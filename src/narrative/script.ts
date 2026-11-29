@@ -59,7 +59,7 @@ const INTRO_BEATS_RAW: readonly NarrativeBeat[] = [
   { at: 12.5, line: '门什么时候锁的？外面还有光。', lineEnd: 15.5, channel: 'player' },
   { at: 16, shot: 'introTowel', shotDuration: 2.8, sfx: 'bossBreath', grade: { sway: 0.45 } },
   { at: 20, shot: 'introTable', shotDuration: 3.0, sfx: 'spin', grade: { sway: 0.25 } },
-  { at: 20, line: '三层，二十一袋血。换担保人，从头还。', lineEnd: 23.4, channel: 'enemy' },
+  { at: 23.15, line: '三层，二十一袋血。换担保人，从头还。', lineEnd: 23.95, channel: 'enemy' },
   { at: 24, line: '什么意思？', lineEnd: 25.9, sfx: 'lowThump', grade: { flicker: 3.2 }, channel: 'player' },
   { at: 26.2, line: '血和名字，都归这张桌子。', lineEnd: 28.6, grade: { flicker: 1.0 }, channel: 'enemy' },
   { at: 29, shot: 'introBoss', shotDuration: 1.8, sfx: 'bossBreath', grade: { sway: 0.12 } },

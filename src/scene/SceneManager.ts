@@ -2298,7 +2298,6 @@ export class SceneManager {
     const total = Math.max(0, Math.min(8, Math.round(live + blank)))
     const liveCount = Math.max(0, Math.min(total, Math.round(live)))
     const down = -BULLET_TRAY.travel
-    const from = tray.lift.position.y
     tray.active = true
     tray.light.intensity = 0
     tray.revealCued = false
@@ -2306,6 +2305,17 @@ export class SceneManager {
       bullet.group.visible = false
       bullet.group.position.y = -0.24
     }
+    tray.lift.position.y = 0
+    // 弹壳升起与滑轨声排在特写真正开镜的那一拍触发：
+    // reload 可能与 2D 过场/血袋特写同拍，先播的话镜头到位时只剩一盘静物
+    this.scheduleBulletTrayCloseup(tray, generation, down, total, liveCount)
+  }
+
+  /** 托盘下沉 → 弹壳逐个升起（首颗升起时报一次滑轨声）→ 升回桌面并打亮 */
+  private playBulletTrayReveal(generation: number, down: number, total: number, liveCount: number): void {
+    const tray = this.bulletTray
+    if (!tray) return
+    const from = tray.lift.position.y
 
     this.tween({
       duration: this.reducedMotion ? 0.1 : 0.18,
@@ -2359,13 +2369,27 @@ export class SceneManager {
         })
       },
     })
+  }
 
-    this.scheduleBulletTrayCloseup(tray, generation, down)
+  /** 弹盘特写停留 = 最后一颗弹壳升起到位的用时 + 0.4s 收尾读盘，不再留静默尾段 */
+  private bulletTrayHoldMs(total: number): number {
+    const lift = this.reducedMotion ? 100 : 180
+    const riseStart = this.reducedMotion ? 0 : 280
+    const stagger = this.reducedMotion ? 0 : 60
+    const rise = this.reducedMotion ? 160 : 420
+    const content = lift + (total > 0 ? riseStart + (total - 1) * stagger + rise : 0)
+    return content + 400
   }
 
   /** 弹盘特写与收盘：血袋特写/覆盖层期间挂起，结束后补播；特写中途被抢占时，等结束再回位收盘 */
-  private scheduleBulletTrayCloseup(tray: BulletTrayView, generation: number, down: number): void {
-    const holdMs = this.reducedMotion ? 850 : 2050
+  private scheduleBulletTrayCloseup(
+    tray: BulletTrayView,
+    generation: number,
+    down: number,
+    total: number,
+    liveCount: number,
+  ): void {
+    const holdMs = this.bulletTrayHoldMs(total)
     const pollMs = this.reducedMotion ? 60 : 120
     const waitFree = (next: () => void): void => {
       if (this.disposed || generation !== tray.generation) return
@@ -2377,6 +2401,7 @@ export class SceneManager {
     }
     waitFree(() => {
       if (this.disposed || generation !== tray.generation) return
+      this.playBulletTrayReveal(generation, down, total, liveCount)
       this.setShot('bulletTray', 0.45)
       window.setTimeout(() => {
         waitFree(() => {

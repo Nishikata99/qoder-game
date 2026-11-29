@@ -127,8 +127,13 @@ export class CorridorScene {
   private readonly renderer: THREE.WebGLRenderer
   private readonly textures = new TextureFactory()
   private dust: THREE.Points | null = null
-  private coneMat: THREE.MeshBasicMaterial | null = null
   private bulbMat: THREE.MeshStandardMaterial | null = null
+  private readonly wallLamp = new THREE.PointLight(0xffa45c, 8.0, 5.5, 2)
+  private readonly emergencyLamp = new THREE.PointLight(0x86b6c4, 2.6, 4.5, 2)
+  private readonly doorLamp = new THREE.PointLight(0xffb066, 2.0, 3.6, 2)
+  private dressing: THREE.Group | null = null
+  private fixturesBuilt = false
+  private floorDressed = false
   private readyAt = 0
   private readonly scene = new THREE.Scene()
   private readonly camera: THREE.PerspectiveCamera
@@ -181,20 +186,26 @@ export class CorridorScene {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.3
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.camera = new THREE.PerspectiveCamera(58, 1, 0.05, 40)
     this.camera.position.set(0, 1.6, 0)
     this.scene.fog = new THREE.FogExp2(0x030504, 0.085)
-    this.scene.add(new THREE.HemisphereLight(0x1a2018, 0x05060a, 0.22))
+    this.scene.add(new THREE.HemisphereLight(0x1a2018, 0x05060a, 0.26))
     this.lamp.position.set(0, 2.45, -12)
     this.lamp.castShadow = true
     this.lamp.shadow.mapSize.set(512, 512)
     this.lamp.shadow.bias = -0.002
     this.scene.add(this.lamp)
-    const fill = new THREE.PointLight(0x5a728f, 2.2, 10, 2)
+    const fill = new THREE.PointLight(0x5a728f, 2.6, 12, 2)
     fill.position.set(0, 2.4, -1)
     this.scene.add(fill)
+    // 左右墙面各一盏（暖壁灯 / 冷应急灯）+ 门楣小灯，构建明暗节奏；只有吊灯投影
+    this.wallLamp.position.set(-1.1, 2.0, -3.2)
+    this.emergencyLamp.position.set(1.0, 2.02, -6.8)
+    this.doorLamp.position.set(0, 2.3, -13.5)
+    this.scene.add(this.wallLamp, this.emergencyLamp, this.doorLamp)
     this.composer = new EffectComposer(this.renderer)
     this.composer.addPass(new RenderPass(this.scene, this.camera))
     this.crtPass = new ShaderPass(CorridorCrtShader)
@@ -859,7 +870,6 @@ export class CorridorScene {
     if (this.silhouette && this.phase !== 'walk') this.silhouette.visible = false
     this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker * lampDip
     if (this.bulbMat) this.bulbMat.emissiveIntensity = 4 * (0.12 + 0.88 * flicker)
-    if (this.coneMat) this.coneMat.opacity = 0.045 * (0.15 + 0.85 * flicker)
     if (this.dust) {
       this.dust.rotation.y = Math.sin(this.elapsed * 0.05) * 0.03
       this.dust.position.y = Math.sin(this.elapsed * 0.3) * 0.05
@@ -871,7 +881,7 @@ export class CorridorScene {
   private retexture(root: THREE.Object3D): void {
     const wallTex = this.textures.get('corridor-wall')
     wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping
-    wallTex.repeat.set(4, 1)
+    wallTex.repeat.set(2, 10)
     const floorTex = this.textures.get('corridor-floor')
     floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping
     floorTex.repeat.set(2, 12)
@@ -894,20 +904,22 @@ export class CorridorScene {
       object.castShadow = true
       object.receiveShadow = true
       if (!(object.material instanceof THREE.Material)) return
+      // glb 里同名材质会带 .001/.002 后缀，必须按前缀匹配
       const name = object.material.name
-      if (name === 'MAT_Wall_Peeling' || name === 'MAT_Wall_Stain') {
+      if (!name) return
+      if (name.startsWith('MAT_Wall_Peeling') || name.startsWith('MAT_Wall_Stain')) {
         replaced.add(object.material)
         object.material = wallMat
-      } else if (name === 'MAT_Floor_Damp') {
+      } else if (name.startsWith('MAT_Floor_Damp')) {
         replaced.add(object.material)
         object.material = floorMat
-      } else if (name === 'MAT_Ceiling') {
+      } else if (name.startsWith('MAT_Ceiling')) {
         replaced.add(object.material)
         object.material = ceilMat
-      } else if (name === 'MAT_Door_Wood' || name === 'MAT_Door_Wood_B') {
+      } else if (name.startsWith('MAT_Door_Wood')) {
         replaced.add(object.material)
         object.material = doorMat
-      } else if (name === 'MAT_Frame' || name === 'MAT_RustPipe') {
+      } else if (name.startsWith('MAT_Frame') || name.startsWith('MAT_RustPipe')) {
         replaced.add(object.material)
         object.material = rustMat
       }
@@ -916,20 +928,6 @@ export class CorridorScene {
   }
 
   private buildAtmosphere(): void {
-    const coneGeo = new THREE.ConeGeometry(1.1, 2.45, 24, 1, true)
-    const coneMat = new THREE.MeshBasicMaterial({
-      color: 0xffc084,
-      transparent: true,
-      opacity: 0.045,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    })
-    const cone = new THREE.Mesh(coneGeo, coneMat)
-    this.coneMat = coneMat
-    cone.position.set(0, 1.22, -12)
-    this.scene.add(cone)
-
     const count = 120
     const positions = new Float32Array(count * 3)
     for (let i = 0; i < count; i += 1) {
@@ -941,29 +939,185 @@ export class CorridorScene {
     dustGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
     const dustMat = new THREE.PointsMaterial({
       color: 0x9a8f7a,
-      size: 0.02,
+      map: this.textures.get('dust'),
+      size: 0.035,
       transparent: true,
-      opacity: 0.35,
+      opacity: 0.3,
       depthWrite: false,
     })
     this.dust = new THREE.Points(dustGeo, dustMat)
     this.scene.add(this.dust)
 
-    // 积水：只借吊灯反光的湿亮斑
-    const puddleMat = new THREE.MeshStandardMaterial({ color: 0x0a0d0c, roughness: 0.08, metalness: 0.55 })
-    for (const [x, z, sx, sz] of [
-      [-0.45, -3.2, 0.7, 1.1],
-      [0.5, -7.6, 0.9, 1.4],
-      [-0.2, -11.2, 0.6, 0.8],
-    ] as const) {
-      const puddle = new THREE.Mesh(new THREE.PlaneGeometry(sx, sz), puddleMat)
-      puddle.rotation.x = -Math.PI / 2
-      puddle.position.set(x, 0.006, z)
-      puddle.receiveShadow = true
-      this.scene.add(puddle)
-    }
+    this.buildFixtures()
+    this.buildDressing()
+    this.buildFloorDressing()
   }
 
+  /** 墙面灯具：暖壁灯 / 冷应急灯 / 门楣小灯。灯具是唯一发光体，光源在构造时已建好 */
+  private buildFixtures(): void {
+    if (this.fixturesBuilt) return
+    this.fixturesBuilt = true
+    const rustTex = this.textures.get('corridor-rust')
+    const iron = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.62, metalness: 0.45 })
+    const warmLens = new THREE.MeshStandardMaterial({ color: 0x1c1309, emissive: 0xffa457, emissiveIntensity: 1.8, roughness: 0.6 })
+    const coldLens = new THREE.MeshStandardMaterial({ color: 0x0d1512, emissive: 0x86b6c4, emissiveIntensity: 1.0, roughness: 0.6 })
+    const doorLens = new THREE.MeshStandardMaterial({ color: 0x1c1309, emissive: 0xffb066, emissiveIntensity: 1.6, roughness: 0.6 })
+
+    // 左墙暖壁灯：悬臂 + 锥形罩 + 灯泡（立体件，侧面看不会成霓虹条）
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.2), iron)
+    arm.position.set(-1.24, 2.2, -3.2)
+    const shade = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.16, 16, 1, true), iron)
+    shade.position.set(-1.12, 2.12, -3.2)
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 8), warmLens)
+    bulb.position.set(-1.12, 2.05, -3.2)
+
+    // 右墙应急灯：铁盒 + 朝走廊的发光片
+    const ebox = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.12), iron)
+    ebox.position.set(1.24, 2.05, -6.8)
+    const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.07), coldLens)
+    lens.position.set(1.148, 2.05, -6.8)
+    lens.rotation.y = -Math.PI / 2
+
+    const hood = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.09, 0.16), iron)
+    hood.position.set(0, 2.56, -14.62)
+    const doorPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.05), doorLens)
+    doorPanel.position.set(0, 2.52, -14.53)
+
+    this.scene.add(arm, shade, bulb, ebox, lens, hood, doorPanel)
+  }
+
+  /** 墙裙 + 压条 + 顶梁 + 顶面风管：只加装饰几何，不改 glb */
+  private buildDressing(): void {
+    if (this.dressing) return
+    const group = new THREE.Group()
+
+    const wainTex = this.textures.get('corridor-wainscot')
+    wainTex.wrapS = wainTex.wrapT = THREE.RepeatWrapping
+    wainTex.repeat.set(10, 1)
+    const wainMat = new THREE.MeshStandardMaterial({
+      map: wainTex,
+      bumpMap: wainTex,
+      bumpScale: 0.018,
+      roughness: 0.92,
+    })
+
+    const doorTex = this.textures.get('corridor-door')
+    const beamTex = doorTex.clone()
+    beamTex.wrapS = beamTex.wrapT = THREE.RepeatWrapping
+    beamTex.repeat.set(3, 1)
+    beamTex.needsUpdate = true
+    const trimMat = new THREE.MeshStandardMaterial({ map: beamTex, roughness: 0.78 })
+
+    const rustTex = this.textures.get('corridor-rust')
+    const ductMat = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.6, metalness: 0.5 })
+
+    const bandGeo = new THREE.PlaneGeometry(17.9, 0.74)
+    const bandL = new THREE.Mesh(bandGeo, wainMat)
+    bandL.position.set(-1.305, 0.55, -6.0)
+    bandL.rotation.y = Math.PI / 2
+    const bandR = new THREE.Mesh(bandGeo, wainMat)
+    bandR.position.set(1.305, 0.55, -6.0)
+    bandR.rotation.y = -Math.PI / 2
+
+    const railGeo = new THREE.BoxGeometry(0.055, 0.05, 17.9)
+    const railL = new THREE.Mesh(railGeo, trimMat)
+    railL.position.set(-1.30, 0.945, -6.0)
+    const railR = new THREE.Mesh(railGeo, trimMat)
+    railR.position.set(1.30, 0.945, -6.0)
+
+    const beamGeo = new THREE.BoxGeometry(2.62, 0.14, 0.18)
+    for (const z of [0.6, -4.4, -9.4]) {
+      const beam = new THREE.Mesh(beamGeo, trimMat)
+      beam.position.set(0, 2.9, z)
+      group.add(beam)
+    }
+
+    // 左侧顶面风管（走在横梁下方，避开吊灯绳）
+    const duct = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 17.4, 12, 1, true), ductMat)
+    duct.rotation.x = Math.PI / 2
+    duct.position.set(-0.92, 2.7, -6.0)
+    group.add(duct)
+    const collarGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.06, 12, 1, true)
+    for (const z of [0.4, -6.0, -12.4]) {
+      const collar = new THREE.Mesh(collarGeo, ductMat)
+      collar.rotation.x = Math.PI / 2
+      collar.position.set(-0.92, 2.7, z)
+      group.add(collar)
+    }
+
+    group.add(bandL, bandR, railL, railR)
+    this.scene.add(group)
+    this.dressing = group
+  }
+
+  /** 地面：湿亮积水、血渍拖痕、门前暖光池 */
+  private buildFloorDressing(): void {
+    if (this.floorDressed) return
+    this.floorDressed = true
+    // 积水用烘焙贴花：深色水面 + 暖色灯影，靠贴图读"湿"，避免黑椭圆
+    const puddleTex = this.textures.get('corridor-puddle')
+    const puddleMat = new THREE.MeshBasicMaterial({
+      map: puddleTex,
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+    })
+    for (const [x, z, sx, sz, rot] of [
+      [-0.45, -3.2, 1.0, 0.7, 0.4],
+      [0.5, -7.6, 1.3, 0.9, -0.3],
+      [-0.2, -11.2, 0.9, 0.6, 0.2],
+      [0.2, -13.15, 1.5, 0.8, -0.15],
+    ] as const) {
+      const puddle = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), puddleMat)
+      puddle.rotation.set(-Math.PI / 2, 0, rot)
+      puddle.scale.set(sx, sz, 1)
+      puddle.position.set(x, 0.006, z)
+      this.scene.add(puddle)
+    }
+
+    const poolCanvas = document.createElement('canvas')
+    poolCanvas.width = 256
+    poolCanvas.height = 256
+    const poolCtx = poolCanvas.getContext('2d')
+    if (poolCtx) {
+      const grad = poolCtx.createRadialGradient(128, 128, 8, 128, 128, 126)
+      grad.addColorStop(0, 'rgba(255,176,102,0.16)')
+      grad.addColorStop(0.45, 'rgba(255,150,80,0.07)')
+      grad.addColorStop(1, 'rgba(255,140,70,0)')
+      poolCtx.fillStyle = grad
+      poolCtx.fillRect(0, 0, 256, 256)
+    }
+    const poolTex = new THREE.CanvasTexture(poolCanvas)
+    poolTex.colorSpace = THREE.SRGBColorSpace
+    const pool = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.2, 2.8),
+      new THREE.MeshBasicMaterial({
+        map: poolTex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    )
+    pool.rotation.x = -Math.PI / 2
+    pool.position.set(0, 0.004, -13.2)
+    this.scene.add(pool)
+
+    const bloodTex = this.textures.get('corridor-blood')
+    const blood = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 1.0),
+      new THREE.MeshStandardMaterial({
+        map: bloodTex,
+        transparent: true,
+        roughness: 0.5,
+        metalness: 0.1,
+        depthWrite: false,
+      }),
+    )
+    blood.rotation.set(-Math.PI / 2, 0, 0.6)
+    blood.position.set(0.5, 0.005, -12.35)
+    this.scene.add(blood)
+  }
   private updateWalkLines(): void {
     const line = WALK_LINES[this.walkLineIndex]
     if (!line) {

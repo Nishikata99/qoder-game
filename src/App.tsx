@@ -758,7 +758,40 @@ export default function App() {
   // 仅开发期道具动作验收入口：生产构建会被摇掉
   useEffect(() => {
     if (!import.meta.env.DEV) return
-    const host = window as unknown as { __itemActionDebug?: unknown }
+    const host = window as unknown as { __itemActionDebug?: unknown; __devBridge?: unknown; __audioRec?: unknown; __audioRecState?: unknown }
+    // 录屏自动化用：与开发者面板同一桥，生产构建随本 effect 一起被摇掉
+    host.__devBridge = devBridge
+    // 录屏自动化用：主输出搭录音 tap，直接收游戏原声（DEV only）
+    host.__audioRec = {
+      start(): boolean {
+        const se = sound as unknown as { ctx: AudioContext | null; master: GainNode | null }
+        const ctx = se.ctx
+        const master = se.master
+        if (!ctx || !master) return false
+        if (host.__audioRecState) return true
+        const dest = ctx.createMediaStreamDestination()
+        master.connect(dest)
+        const rec = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus' })
+        const chunks: Blob[] = []
+        rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data) }
+        rec.start(250)
+        host.__audioRecState = { rec, dest, chunks, master }
+        return true
+      },
+      async stop(): Promise<string | null> {
+        const st = host.__audioRecState as { rec: MediaRecorder; dest: MediaStreamAudioDestinationNode; chunks: Blob[]; master: GainNode } | null
+        if (!st) return null
+        const done = new Promise<Blob>((resolve) => { st.rec.onstop = () => resolve(new Blob(st.chunks, { type: 'audio/webm' })) })
+        st.rec.stop()
+        const blob = await done
+        st.master.disconnect(st.dest)
+        host.__audioRecState = null
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        let bin = ''
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!)
+        return btoa(bin)
+      },
+    }
     host.__itemActionDebug = {
       grant: (item: ItemId) => devBridge.grantItem(item),
       hp: (value: number) => devBridge.setPlayerHp(value),
@@ -782,8 +815,18 @@ export default function App() {
         setEnemyTrump({ id: bannerId.current, trump })
       },
     }
-    return () => { delete host.__itemActionDebug }
-  }, [game, devBridge])
+    return () => {
+      const st = host.__audioRecState as { rec: MediaRecorder; dest: MediaStreamAudioDestinationNode; master: GainNode } | null
+      if (st) {
+        try { st.rec.stop() } catch { /* 已停止 */ }
+        st.master.disconnect(st.dest)
+        host.__audioRecState = null
+      }
+      delete host.__itemActionDebug
+      delete host.__devBridge
+      delete host.__audioRec
+    }
+  }, [game, devBridge, sound])
 
   const unlocked = useMemo(
     () => new Set<ItemId>(snapshot?.unlockedItems ?? []),

@@ -62,7 +62,7 @@ audio{width:100%;height:34px;margin-top:6px}
 </div>
 <script>
 'use strict'
-const DATA_FILES = ['narrative.json','game.json','beats.json','cutscenes.json']
+const DATA_FILES = ['narrative.json','game.json','beats.json','cutscenes.json','corridor.json']
 const data = {}, orig = {}
 const dirty = new Set()
 const $ = (s, el=document) => el.querySelector(s)
@@ -80,6 +80,25 @@ function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','
 function renderText() {
   const n = data['narrative.json'], b = data['beats.json'], c = data['cutscenes.json']
   let h = '<div class="card"><h3>基础</h3><label>讨债人名字</label><input type=text data-path="narrative.json/bossName" value="'+esc(n.bossName)+'"></div>'
+  const co = data['corridor.json']
+  h += '<div class="card"><h3>开场走廊 · 行走独白</h3>'
+  co.walk.forEach((l,i)=>{
+    h += '<div class="row"><div style="flex:3"><label>['+l.at+'s → '+l.end+'s] 独白</label><textarea data-path="corridor.json/walk/'+i+'/text">'+esc(l.text)+'</textarea></div>'
+       + '<div><label>开始(s)</label><input type=number step=0.1 data-path="corridor.json/walk/'+i+'/at" value="'+l.at+'"></div>'
+       + '<div><label>结束(s)</label><input type=number step=0.1 data-path="corridor.json/walk/'+i+'/end" value="'+l.end+'"></div></div>'
+  })
+  h += '<label>点击画面提示</label><input type=text data-path="corridor.json/cta" value="'+esc(co.cta)+'">'
+  h += '<h3 class="muted" style="margin-top:14px">门提示（底部，{n}=存档层数）</h3>'
+  const dhLabels = { hoverLeft:'悬停左门', hoverRightResume:'悬停右门（有存档）', hoverRightSealed:'悬停右门（无存档）', neutralResume:'未悬停（有存档）', neutralSealed:'未悬停（无存档）' }
+  for (const [k,label] of Object.entries(dhLabels)) {
+    h += '<label>'+label+'</label><input type=text data-path="corridor.json/doorHints/'+k+'" value="'+esc(co.doorHints[k])+'">'
+  }
+  h += '<h3 class="muted" style="margin-top:14px">3D 门牌文字（{n}=存档层数，进走廊时现画）</h3>'
+  const plLabels = { leftLabel:'左门 · 门楣', leftTitle:'左门 · 主字', rightLabel:'右门 · 门楣', rightResume:'右门 · 主字（续玩）', sealedLabel:'封死牌 · 门楣', sealedStamp:'封死牌 · 红字' }
+  for (const [k,label] of Object.entries(plLabels)) {
+    h += '<label>'+label+'</label><input type=text data-path="corridor.json/plates/'+k+'" value="'+esc(co.plates[k])+'">'
+  }
+  h += '<label>模型加载失败提示</label><input type=text data-path="corridor.json/loadError" value="'+esc(co.loadError)+'"></div>'
   h += '<div class="card"><h3>三层标题</h3>'
   n.levelNarrative.forEach((l,i)=>{
     h += '<div class="row"><div style="flex:1"><label>第'+(i+1)+'层 名字</label><input type=text data-path="narrative.json/levelNarrative/'+i+'/name" value="'+esc(l.name)+'"></div>'

@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 const root = path.resolve(import.meta.dirname)
 const dataDir = path.join(root, 'src', 'data')
 const backupDir = path.join(root, 'backups', 'editor')
-const DATA_FILES = ['narrative.json', 'game.json', 'beats.json', 'cutscenes.json']
+const DATA_FILES = ['narrative.json', 'game.json', 'beats.json', 'cutscenes.json', 'corridor.json']
 
 let building = null
 
@@ -114,6 +114,27 @@ function validatePayload(name, body) {
         if (!['player', 'enemy', 'sister'].includes(e.channel)) return `clues.${key} channel 非法`
       }
     }
+  }
+  if (name === 'corridor.json') {
+    if (!Array.isArray(body.walk) || body.walk.length === 0) return 'walk 必须是非空数组'
+    for (const [i, l] of body.walk.entries()) {
+      if (typeof l.text !== 'string' || !l.text.trim()) return `walk[${i}].text 不能为空`
+      if (!Number.isFinite(l.at) || !Number.isFinite(l.end)) return `walk[${i}] at/end 必须是数字`
+      if (l.end <= l.at) return `walk[${i}] end 必须大于 at`
+      if (l.sfx !== undefined && !['paperRustle', 'lowThump'].includes(l.sfx)) return `walk[${i}].sfx 非法`
+    }
+    if (typeof body.cta !== 'string' || !body.cta.trim()) return 'cta 不能为空'
+    const dh = body.doorHints
+    for (const k of ['hoverLeft', 'hoverRightResume', 'hoverRightSealed', 'neutralResume', 'neutralSealed']) {
+      if (typeof dh?.[k] !== 'string' || !dh[k].trim()) return `doorHints.${k} 不能为空`
+    }
+    if (!dh.hoverRightResume.includes('{n}')) return 'doorHints.hoverRightResume 必须包含 {n} 占位层数'
+    const pl = body.plates
+    for (const k of ['leftLabel', 'leftTitle', 'rightLabel', 'rightResume', 'sealedLabel', 'sealedStamp']) {
+      if (typeof pl?.[k] !== 'string' || !pl[k].trim()) return `plates.${k} 不能为空`
+    }
+    if (!pl.rightResume.includes('{n}')) return 'plates.rightResume 必须包含 {n} 占位层数'
+    if (typeof body.loadError !== 'string' || !body.loadError.trim()) return 'loadError 不能为空'
   }
   if (name === 'cutscenes.json') {
     for (const grp of ['cutscenes', 'endings']) {

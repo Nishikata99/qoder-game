@@ -2,29 +2,34 @@ import { useEffect, useRef, useState } from 'react'
 import type { SoundEngine } from '../audio/SoundEngine'
 import { CorridorScene } from '../intro/CorridorScene'
 import { LongPressSkipIndicator } from './LongPressSkipIndicator'
-import { TYPE_CHAR_MS, TYPE_PAUSE_CHARS, TYPE_PAUSE_MS } from '../narrative/dialogue'
+import { CORRIDOR_TYPING_PACE, typingDurations } from '../narrative/dialogue'
+import corridorData from '../data/corridor.json'
 
-/** 打字机字幕：与 NarrativeOverlay 同一节奏与打字音，走廊独白用 */
+/** 打字机字幕：走廊独白按说话式停顿节奏逐字显示，并带打字音 */
 function TypedLine({ text, sound }: { readonly text: string; readonly sound: SoundEngine }) {
   const [typed, setTyped] = useState(0)
   useEffect(() => {
     setTyped(0)
     let raf = 0
     let last = -1
+    const chars = [...text]
+    const durations = typingDurations(text, CORRIDOR_TYPING_PACE)
     const start = performance.now()
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop)
       const elapsed = now - start
       let acc = 0
       let count = 0
-      for (const ch of text) {
+      for (let i = 0; i < durations.length; i += 1) {
         if (elapsed < acc) break
         count += 1
-        acc += TYPE_CHAR_MS + (TYPE_PAUSE_CHARS.includes(ch) ? TYPE_PAUSE_MS : 0)
+        acc += durations[i]
       }
       if (count !== last) {
-        // 与游戏内一致：首字不出声，之后每多一个字响一下，标点停顿后同样续响
-        if (count > last && last >= 0) sound.playTypeTick()
+        // 首字不出声；标点本身不响，停顿后落在下一个字上再续响
+        if (count > last && last >= 1 && CORRIDOR_TYPING_PACE.pauseMs(chars[count - 1]) === null) {
+          sound.playTypeTick()
+        }
         last = count
         setTyped(count)
       }
@@ -126,16 +131,17 @@ export function CorridorIntro({
   startWalkRef.current = () => void handleStart()
 
   const subtitle = walkLine
+  const hints = corridorData.doorHints
   const doorHint =
     hoveredDoor === 'L'
-      ? '左门 · 血色底注'
+      ? hints.hoverLeft
       : hoveredDoor === 'R'
         ? resumeLevel !== null
-          ? `右门 · 继续第 ${resumeLevel} 层`
-          : '右门封着 · 锁眼被人灌了铅'
+          ? hints.hoverRightResume.replace('{n}', String(resumeLevel))
+          : hints.hoverRightSealed
         : resumeLevel !== null
-          ? '左门新开一局 · 右门继续'
-          : '左门新开一局 · 右门封死'
+          ? hints.neutralResume
+          : hints.neutralSealed
 
   return (
     <div className="absolute inset-0 z-40 bg-black" data-testid="corridor-intro">
@@ -156,7 +162,7 @@ export function CorridorIntro({
       ) : null}
       {ready && !started && !doorPhase ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-[10vh] flex justify-center px-6">
-          <p className="font-display text-sm tracking-[0.3em] text-bone-200/60">点击画面 · 走进走廊</p>
+          <p className="font-display text-sm tracking-[0.3em] text-bone-200/60">{corridorData.cta}</p>
         </div>
       ) : null}
       {doorPhase && !chosen ? (

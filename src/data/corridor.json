@@ -1,0 +1,38 @@
+{
+  "walk": [
+    {
+      "at": 1,
+      "end": 4.3,
+      "text": "我的妹妹小棠突然消失了...只留下了半张血契",
+      "sfx": "paperRustle"
+    },
+    {
+      "at": 5,
+      "end": 8.2,
+      "text": "我根据线索，找到了她最后出现的地方"
+    },
+    {
+      "at": 8.4,
+      "end": 10.8,
+      "text": "这里有两扇门，她走的是哪一扇？",
+      "sfx": "lowThump"
+    }
+  ],
+  "cta": "点击画面 · 走进走廊",
+  "doorHints": {
+    "hoverLeft": "左门 · 血色底注",
+    "hoverRightResume": "右门 · 继续第 {n} 层",
+    "hoverRightSealed": "右门封着 · 锁眼被人灌了铅",
+    "neutralResume": "左门新开一局 · 右门继续",
+    "neutralSealed": "左门新开一局 · 右门封死"
+  },
+  "plates": {
+    "leftLabel": "左门",
+    "leftTitle": "血色底注",
+    "rightLabel": "右门",
+    "rightResume": "继续第 {n} 层",
+    "sealedLabel": "右 门",
+    "sealedStamp": "封"
+  },
+  "loadError": "走廊模型加载失败，请检查网络后重试。"
+}

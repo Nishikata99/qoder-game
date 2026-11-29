@@ -9,6 +9,8 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { SoundEngine } from '../audio/SoundEngine'
 import { TextureFactory } from '../scene/TextureFactory'
 import { isDocumentBackgrounded } from '../browserVisibility'
+import corridorData from '../data/corridor.json'
+import { CORRIDOR_TYPING_PACE, typingDurationMs } from '../narrative/dialogue'
 
 // 紧张探索步速：10.4m / 11s ≈ 0.95m/s，sine 缓动峰值 ≈1.5m/s
 const WALK_SECONDS = 11
@@ -111,12 +113,19 @@ interface CorridorCallbacks {
   readonly onDoorChosen: () => void
 }
 
-/** 行走字幕时间表（秒，相对 beginWalk）：血契动机 → 21 袋底注 → 临近双门 */
-const WALK_LINES: ReadonlyArray<{ at: number; end: number; text: string; sfx?: 'paperRustle' | 'lowThump' }> = [
-  { at: 1.0, end: 4.3, text: '半张血契……另一半，在小棠手里。', sfx: 'paperRustle' },
-  { at: 5.0, end: 8.2, text: '她替我签了名，进去凑那二十一袋血。' },
-  { at: 8.8, end: 10.8, text: '两扇门。她走的是哪一扇？', sfx: 'lowThump' },
-]
+/** 行走字幕时间表（秒，相对 beginWalk）：血契动机 → 21 袋底注 → 临近双门。文案在 src/data/corridor.json */
+export const WALK_LINES: ReadonlyArray<{ at: number; end: number; text: string; sfx?: 'paperRustle' | 'lowThump' }> =
+  corridorData.walk as ReadonlyArray<{ at: number; end: number; text: string; sfx?: 'paperRustle' | 'lowThump' }>
+
+const WALK_LINE_MIN_HOLD = 1.2
+/** 11s 切敲门阶段，字幕必须提前收尾 */
+const WALK_LINE_CLOSE_CAP = 10.9
+
+/** 实际收起时刻：打完后再停留 1.2s，且不早于 JSON 的 end；封顶 10.9s */
+export function corridorLineCloseAt(line: { at: number; end: number; text: string }): number {
+  const typing = typingDurationMs(line.text, CORRIDOR_TYPING_PACE) / 1000
+  return Math.min(WALK_LINE_CLOSE_CAP, Math.max(line.end, line.at + typing + WALK_LINE_MIN_HOLD))
+}
 
 function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
@@ -206,6 +215,7 @@ export class CorridorScene {
   private openFrom = 0
   private walkLineIndex = 0
   private walkLineOpen = false
+  private walkLineCloseTimes: number[] = []
   private readonly resumeLevel: number | null
   private readonly raycaster = new THREE.Raycaster()
   private readonly pointer = new THREE.Vector2()
@@ -321,7 +331,7 @@ export class CorridorScene {
           void this.load()
         }, 1000)
       } else {
-        this.callbacks.onLoadError('走廊模型加载失败，请检查网络后重试。')
+        this.callbacks.onLoadError(corridorData.loadError)
       }
     } finally {
       if (this.loadTimer !== null) {
@@ -343,6 +353,7 @@ export class CorridorScene {
     this.phaseTime = 0
     this.walkLineIndex = 0
     this.walkLineOpen = false
+    this.walkLineCloseTimes = WALK_LINES.map(corridorLineCloseAt)
     this.callbacks.onWalkStart()
   }
 
@@ -472,14 +483,15 @@ export class CorridorScene {
 
   /** 门楣铜牌：左门写新局入口，右门按存档有无写「继续」或封条 */
   private buildDoorPlates(): void {
-    const left = this.makeDoorPlate('左门', '血色底注', -0.85, 76)
+    const p = corridorData.plates
+    const left = this.makeDoorPlate(p.leftLabel, p.leftTitle, -0.85, 76)
     if (left) {
       this.doorPlateL = left.group
       this.doorPlateFaceL = left.face
       this.addPlateNail('L', left.group.position.x)
     }
     const right = this.resumeLevel !== null
-      ? this.makeDoorPlate('右门', `继续第 ${this.resumeLevel} 层`, 0.85, 56, 0.64)
+      ? this.makeDoorPlate(p.rightLabel, p.rightResume.replace('{n}', String(this.resumeLevel)), 0.85, 56, 0.64)
       : this.makeSealedPlate(0.85)
     if (right) {
       this.doorPlateR = right.group
@@ -567,10 +579,10 @@ export class CorridorScene {
     ctx.textAlign = 'center'
     ctx.fillStyle = 'rgba(150,110,70,0.5)'
     ctx.font = '600 30px "SimSun", "Songti SC", serif'
-    ctx.fillText('右 门', canvas.width / 2, 72)
+    ctx.fillText(corridorData.plates.sealedLabel, canvas.width / 2, 72)
     ctx.fillStyle = '#93372a'
     ctx.font = '700 128px "SimSun", "Songti SC", serif'
-    ctx.fillText('封', canvas.width / 2, 194)
+    ctx.fillText(corridorData.plates.sealedStamp, canvas.width / 2, 194)
     const created = this.makePlateMesh(canvas, 0.54, 0.245, 0.05)
     if (!created) return null
     created.group.position.set(x + 0.05, 2.128, -13.86)
@@ -1462,7 +1474,7 @@ export class CorridorScene {
       this.callbacks.onWalkLine(line.text)
       return
     }
-    if (this.walkLineOpen && this.phaseTime >= line.end) {
+    if (this.walkLineOpen && this.phaseTime >= (this.walkLineCloseTimes[this.walkLineIndex] ?? line.end)) {
       this.walkLineOpen = false
       this.walkLineIndex += 1
       this.callbacks.onWalkLine(null)

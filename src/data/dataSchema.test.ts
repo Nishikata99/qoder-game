@@ -3,11 +3,14 @@ import narrative from './narrative.json'
 import game from './game.json'
 import beats from './beats.json'
 import cutscenes from './cutscenes.json'
+import corridor from './corridor.json'
 import { LEVELS, ITEM_CATALOG, TRUMP_CATALOG, TRUMP_WEIGHTS, ITEM_IDS, TRUMP_IDS, LEVEL_UNLOCKS } from '../game/GameEngine'
 import { BOSS_NAME, LEVEL_NARRATIVE } from '../narrative/copy'
 import { INTRO_BEATS, RESTART_BEATS, T2_BEATS, T3_BEATS } from '../narrative/script'
 import { CUTSCENES } from '../narrative/cutsceneScript'
 import { ENDINGS } from '../narrative/endingScript'
+import { corridorLineCloseAt, WALK_LINES } from '../intro/CorridorScene'
+import { CORRIDOR_TYPING_PACE, typingDurationMs } from '../narrative/dialogue'
 
 describe('data JSON schema', () => {
   it('narrative covers all three levels and every item flavor', () => {
@@ -100,5 +103,21 @@ describe('data JSON schema', () => {
         expect(['player', 'enemy', 'sister']).toContain(e.channel)
       }
     }
+  })
+
+  it('corridor walk lines come from JSON with sane windows', () => {
+    expect(WALK_LINES.map((l) => l.text)).toEqual(corridor.walk.map((l) => l.text))
+    for (const l of corridor.walk) {
+      expect(l.text.trim()).not.toBe('')
+      expect(l.end).toBeGreaterThan(l.at)
+      const closeAt = corridorLineCloseAt(l)
+      expect(closeAt).toBeLessThanOrEqual(10.9)
+      expect(typingDurationMs(l.text, CORRIDOR_TYPING_PACE), l.text).toBeLessThanOrEqual((closeAt - l.at) * 1000 - 1000)
+    }
+    expect(corridor.cta.trim()).not.toBe('')
+    for (const v of Object.values(corridor.doorHints)) expect(v.trim()).not.toBe('')
+    for (const v of Object.values(corridor.plates)) expect(v.trim()).not.toBe('')
+    expect(corridor.doorHints.hoverRightResume).toContain('{n}')
+    expect(corridor.plates.rightResume).toContain('{n}')
   })
 })

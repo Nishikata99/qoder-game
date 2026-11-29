@@ -4,12 +4,13 @@ import { CorridorScene } from '../intro/CorridorScene'
 import { LongPressSkipIndicator } from './LongPressSkipIndicator'
 import { TYPE_CHAR_MS, TYPE_PAUSE_CHARS, TYPE_PAUSE_MS } from '../narrative/dialogue'
 
-/** 打字机字幕：与 NarrativeOverlay 同一节奏，走廊独白用 */
-function TypedLine({ text }: { readonly text: string }) {
+/** 打字机字幕：与 NarrativeOverlay 同一节奏与打字音，走廊独白用 */
+function TypedLine({ text, sound }: { readonly text: string; readonly sound: SoundEngine }) {
   const [typed, setTyped] = useState(0)
   useEffect(() => {
     setTyped(0)
     let raf = 0
+    let last = -1
     const start = performance.now()
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop)
@@ -21,11 +22,16 @@ function TypedLine({ text }: { readonly text: string }) {
         count += 1
         acc += TYPE_CHAR_MS + (TYPE_PAUSE_CHARS.includes(ch) ? TYPE_PAUSE_MS : 0)
       }
-      setTyped(count)
+      if (count !== last) {
+        // 与游戏内一致：首字不出声，之后每多一个字响一下，标点停顿后同样续响
+        if (count > last && last >= 0) sound.playTypeTick()
+        last = count
+        setTyped(count)
+      }
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [text])
+  }, [text, sound])
   return <>{text.slice(0, typed)}</>
 }
 
@@ -144,7 +150,7 @@ export function CorridorIntro({
       {subtitle ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-[24vh] flex justify-center px-6">
           <p className="corridor-subtitle max-w-xl text-center font-display text-base tracking-[0.18em] text-bone-200/90">
-            <TypedLine key={subtitle} text={subtitle} />
+            <TypedLine key={subtitle} text={subtitle} sound={sound} />
           </p>
         </div>
       ) : null}

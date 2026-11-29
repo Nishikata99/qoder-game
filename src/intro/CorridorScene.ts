@@ -855,6 +855,7 @@ export class CorridorScene {
     if (!fall.landed) {
       fall.landed = true
       this.plateShakeUntil = t + 0.14
+      this.sound.playPlateDrop()
     }
     if (t < tip + air + bounce) {
       const p = (t - tip - air) / bounce

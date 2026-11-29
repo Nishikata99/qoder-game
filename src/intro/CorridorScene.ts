@@ -16,6 +16,28 @@ const OPEN_SECONDS = 1.1
 const GLITCH_SECONDS = 1.2
 const BLACK_SECONDS = 1.0
 
+/** 尽头一次性剪影：第一次行走、第三句独白窗口内闪现，之后本会话不再出现 */
+const SILHOUETTE_AT = 9.0
+const SILHOUETTE_UNTIL = 9.26
+const SILHOUETTE_SEEN_KEY = 'blood-ante.corridorSilhouetteSeen'
+
+function silhouetteAlreadySeen(): boolean {
+  try {
+    return sessionStorage.getItem(SILHOUETTE_SEEN_KEY) === '1'
+  } catch {
+    // 无 sessionStorage（隐私模式）时宁可不播，避免每次进走廊都跳同一处
+    return true
+  }
+}
+
+function markSilhouetteSeen(): void {
+  try {
+    sessionStorage.setItem(SILHOUETTE_SEEN_KEY, '1')
+  } catch {
+    // 忽略：本次仍按已播处理（内存标志），不重复打扰
+  }
+}
+
 const CorridorCrtShader = {
   uniforms: {
     tDiffuse: { value: null },
@@ -141,6 +163,10 @@ export class CorridorScene {
   private hoverDoor: 'L' | 'R' | null = null
   private startRequested = false
   private readonly plateTextures: THREE.Texture[] = []
+  private silhouette: THREE.Mesh | null = null
+  private silhouetteTexture: THREE.Texture | null = null
+  private silhouetteEnabled = false
+  private silhouetteMarked = false
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -219,6 +245,7 @@ export class CorridorScene {
       this.buildAtmosphere()
       this.buildDoorPlates()
       this.buildSealedDoor()
+      this.buildSilhouette()
       this.phase = 'ready'
       this.readyAt = this.elapsed
       this.callbacks.onReady()
@@ -247,6 +274,8 @@ export class CorridorScene {
     this.setHover(null)
     this.canvas.style.cursor = ''
     this.sound.startCorridorDrone()
+    this.silhouetteEnabled = !silhouetteAlreadySeen()
+    this.silhouetteMarked = false
     this.phase = 'walk'
     this.phaseTime = 0
     this.walkLineIndex = 0
@@ -504,6 +533,183 @@ export class CorridorScene {
     }
   }
 
+  /**
+   * 小棠剪影：手绘 CanvasTexture 黑卡（7.6 头身女性比例），立在双门缝前。
+   * 只在第一次行走的独白窗口里可见，靠身后亮墙形成负形；不参与光照与投影。
+   */
+  private buildSilhouette(): void {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1024
+    canvas.height = 2048
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.scale(2, 2)
+
+    // 坐标基于 512×1024：头顶 46，脚底 1002，头高约 127（7.5 头身）
+    const paths: Path2D[] = []
+    const add = (build: (p: Path2D) => void): void => {
+      const path = new Path2D()
+      build(path)
+      paths.push(path)
+    }
+
+    // 及肩长发（略宽于头骨，发梢带波浪）
+    add((p) => {
+      p.moveTo(256, 46)
+      p.bezierCurveTo(212, 46, 196, 76, 194, 112)
+      p.bezierCurveTo(192, 152, 198, 206, 204, 244)
+      p.bezierCurveTo(208, 262, 218, 272, 230, 276)
+      p.quadraticCurveTo(240, 268, 246, 280)
+      p.quadraticCurveTo(254, 266, 262, 280)
+      p.quadraticCurveTo(270, 267, 278, 278)
+      p.quadraticCurveTo(286, 266, 292, 272)
+      p.bezierCurveTo(302, 266, 308, 256, 310, 242)
+      p.bezierCurveTo(316, 204, 320, 152, 318, 112)
+      p.bezierCurveTo(316, 76, 300, 46, 256, 46)
+    })
+    // 头部（颅顶到下巴 127px，宽 84px）
+    add((p) => {
+      p.moveTo(256, 179)
+      p.bezierCurveTo(238, 177, 222, 164, 216, 148)
+      p.bezierCurveTo(209, 128, 210, 106, 217, 90)
+      p.bezierCurveTo(225, 66, 240, 52, 256, 52)
+      p.bezierCurveTo(272, 52, 287, 66, 295, 90)
+      p.bezierCurveTo(302, 106, 303, 128, 296, 148)
+      p.bezierCurveTo(290, 164, 274, 177, 256, 179)
+    })
+    // 颈
+    add((p) => {
+      p.moveTo(240, 170)
+      p.lineTo(272, 170)
+      p.lineTo(276, 212)
+      p.lineTo(236, 212)
+      p.closePath()
+    })
+    // 躯干 + 及膝连衣裙（肩 176、腰 120、下摆 232 宽）
+    add((p) => {
+      p.moveTo(236, 200)
+      p.bezierCurveTo(208, 203, 178, 211, 158, 228)
+      p.bezierCurveTo(148, 236, 144, 247, 147, 260)
+      p.bezierCurveTo(156, 288, 182, 320, 196, 352)
+      p.bezierCurveTo(186, 380, 176, 404, 172, 430)
+      p.bezierCurveTo(158, 490, 150, 600, 140, 698)
+      p.lineTo(372, 698)
+      p.bezierCurveTo(362, 600, 354, 490, 340, 430)
+      p.bezierCurveTo(336, 404, 326, 380, 316, 352)
+      p.bezierCurveTo(330, 320, 356, 288, 365, 260)
+      p.bezierCurveTo(368, 247, 364, 236, 354, 228)
+      p.bezierCurveTo(334, 211, 304, 203, 276, 200)
+      p.closePath()
+    })
+    // 手臂（贴体下垂，肘部与躯干留缝）
+    add((p) => {
+      p.moveTo(146, 238)
+      p.bezierCurveTo(155, 304, 162, 354, 166, 402)
+      p.bezierCurveTo(168, 444, 172, 488, 175, 518)
+      p.lineTo(193, 520)
+      p.bezierCurveTo(191, 488, 187, 444, 185, 402)
+      p.bezierCurveTo(181, 354, 178, 304, 170, 238)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(366, 238)
+      p.bezierCurveTo(357, 304, 350, 354, 346, 402)
+      p.bezierCurveTo(344, 444, 340, 488, 337, 518)
+      p.lineTo(319, 520)
+      p.bezierCurveTo(321, 488, 325, 444, 327, 402)
+      p.bezierCurveTo(331, 354, 334, 304, 342, 238)
+      p.closePath()
+    })
+    // 小腿（膝以下，膝间距约 4cm）
+    add((p) => {
+      p.moveTo(200, 694)
+      p.bezierCurveTo(199, 724, 205, 752, 209, 786)
+      p.bezierCurveTo(205, 792, 204, 800, 205, 812)
+      p.bezierCurveTo(208, 860, 210, 908, 210, 964)
+      p.lineTo(236, 964)
+      p.bezierCurveTo(238, 908, 239, 860, 240, 812)
+      p.bezierCurveTo(241, 800, 242, 792, 240, 786)
+      p.bezierCurveTo(244, 752, 251, 724, 252, 694)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(312, 694)
+      p.bezierCurveTo(313, 724, 307, 752, 303, 786)
+      p.bezierCurveTo(307, 792, 308, 800, 307, 812)
+      p.bezierCurveTo(304, 860, 302, 908, 302, 964)
+      p.lineTo(276, 964)
+      p.bezierCurveTo(274, 908, 273, 860, 272, 812)
+      p.bezierCurveTo(271, 800, 270, 792, 272, 786)
+      p.bezierCurveTo(268, 752, 261, 724, 260, 694)
+      p.closePath()
+    })
+    // 双脚（正面小三角，脚尖略外八）
+    add((p) => {
+      p.moveTo(210, 962)
+      p.lineTo(236, 962)
+      p.lineTo(244, 1002)
+      p.lineTo(204, 1002)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(302, 962)
+      p.lineTo(276, 962)
+      p.lineTo(268, 1002)
+      p.lineTo(308, 1002)
+      p.closePath()
+    })
+
+    ctx.fillStyle = '#050403'
+    // 先做一层 1.2px 羽化边缘，避免 CRT 扫描线下出现硬锯齿；再叠一层实心
+    ctx.filter = 'blur(1.2px)'
+    for (const path of paths) ctx.fill(path)
+    ctx.filter = 'none'
+    for (const path of paths) ctx.fill(path)
+
+    // 飞散发丝：细线，只画在线条层
+    const strands: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+      [200, 128, 184, 156, 192, 198],
+      [198, 206, 186, 228, 198, 252],
+      [314, 132, 330, 162, 320, 202],
+      [316, 204, 328, 226, 316, 250],
+    ]
+    ctx.strokeStyle = '#050403'
+    ctx.lineWidth = 2
+    ctx.lineCap = 'round'
+    const strokeStrands = (): void => {
+      for (const [x1, y1, cx, cy, x2, y2] of strands) {
+        ctx.beginPath()
+        ctx.moveTo(x1, y1)
+        ctx.quadraticCurveTo(cx, cy, x2, y2)
+        ctx.stroke()
+      }
+    }
+    ctx.filter = 'blur(0.8px)'
+    strokeStrands()
+    ctx.filter = 'none'
+    strokeStrands()
+
+    const texture = new THREE.CanvasTexture(canvas)
+    texture.colorSpace = THREE.SRGBColorSpace
+    texture.anisotropy = 4
+    this.silhouetteTexture = texture
+    const material = new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+      fog: false,
+    })
+    // 画布人物高 956/1024，1.64m 卡面对应约 1.53m 身高，脚底贴地
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.82, 1.64), material)
+    // 画在体积光锥之后，否则加色光锥会把她提亮成灰影
+    mesh.renderOrder = 1
+    mesh.position.set(0, 0.7847, -13.6)
+    mesh.visible = false
+    this.silhouette = mesh
+    this.scene.add(mesh)
+  }
+
   /** ready 阶段的坏灯频闪：每 2.4s 一个窗口，多数窗口抽一次 3 连短灭 */
   private readyFlicker(): number {
     const hash = (n: number): number => {
@@ -556,7 +762,8 @@ export class CorridorScene {
     // 呼吸浮动 + 随机游走抖动（比逐帧白噪声柔和）
     this.jitterY = THREE.MathUtils.clamp(this.jitterY + (Math.random() - 0.5) * 0.0012, -0.012, 0.012)
     const breathe = Math.sin(this.elapsed * 2.1) * 0.012 + this.jitterY
-    const glitch = this.crtPass.uniforms.glitch!.value as number
+    let glitch = this.crtPass.uniforms.glitch!.value as number
+    let lampDip = 1
     // 未开局时吊灯接触不良：按时间窗随机抽 3 连短灭，点击起步后回到稳定
     const flicker = this.phase === 'ready' ? this.readyFlicker() : 1
 
@@ -571,8 +778,37 @@ export class CorridorScene {
       // 紧张张望：左右门、天花板缓慢游移，最后 1.2s 缓慢回正
       const recentre = THREE.MathUtils.smoothstep(this.phaseTime, WALK_SECONDS - 1.3, WALK_SECONDS - 0.1)
       const amp = 1 - recentre
-      const targetX = (Math.sin(this.elapsed * 0.55) * 0.5 + Math.sin(this.elapsed * 0.23 + 1.1) * 0.3) * 4 * amp
-      const targetY = 1.5 + (Math.sin(this.elapsed * 0.42 + 0.7) * 0.5 + Math.sin(this.elapsed * 0.19) * 0.3) * 2.5 * amp
+      let targetX = (Math.sin(this.elapsed * 0.55) * 0.5 + Math.sin(this.elapsed * 0.23 + 1.1) * 0.3) * 4 * amp
+      let targetY = 1.5 + (Math.sin(this.elapsed * 0.42 + 0.7) * 0.5 + Math.sin(this.elapsed * 0.19) * 0.3) * 2.5 * amp
+
+      // 尽头剪影：独白「两扇门……」期间把视线收回门缝，闪现前后各做一次坏灯
+      if (this.silhouetteEnabled) {
+        const lookBias = THREE.MathUtils.smoothstep(this.phaseTime, 8.3, 8.9) *
+          (1 - THREE.MathUtils.smoothstep(this.phaseTime, 9.9, 10.5))
+        targetX *= 1 - lookBias
+        targetY = targetY * (1 - lookBias) + 0.95 * lookBias
+        if (!this.silhouetteMarked && this.phaseTime >= SILHOUETTE_AT && this.phaseTime < SILHOUETTE_UNTIL + 0.05) {
+          this.silhouetteMarked = true
+          markSilhouetteSeen()
+        }
+        if (this.phaseTime >= SILHOUETTE_AT - 0.16 && this.phaseTime < SILHOUETTE_AT) lampDip = 0.35
+        if (this.phaseTime >= SILHOUETTE_UNTIL && this.phaseTime < SILHOUETTE_UNTIL + 0.1) lampDip = 0.45
+        const showEdge = this.phaseTime - SILHOUETTE_AT
+        const hideEdge = this.phaseTime - SILHOUETTE_UNTIL
+        let flash = 0
+        if (showEdge >= 0 && showEdge < 0.06) flash = 0.55 * (1 - showEdge / 0.06)
+        if (hideEdge >= 0 && hideEdge < 0.06) flash = Math.max(flash, 0.4 * (1 - hideEdge / 0.06))
+        this.crtPass.uniforms.glitch!.value = flash
+        glitch = flash
+      } else {
+        this.crtPass.uniforms.glitch!.value = 0
+        glitch = 0
+      }
+      if (this.silhouette) {
+        this.silhouette.visible = this.silhouetteEnabled &&
+          this.phaseTime >= SILHOUETTE_AT && this.phaseTime < SILHOUETTE_UNTIL
+      }
+
       const k = Math.min(1, dt * 1.6)
       this.gazeX += (targetX - this.gazeX) * k
       this.gazeY += (targetY - this.gazeY) * k
@@ -620,7 +856,8 @@ export class CorridorScene {
       }
     }
 
-    this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker
+    if (this.silhouette && this.phase !== 'walk') this.silhouette.visible = false
+    this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker * lampDip
     if (this.bulbMat) this.bulbMat.emissiveIntensity = 4 * (0.12 + 0.88 * flicker)
     if (this.coneMat) this.coneMat.opacity = 0.045 * (0.15 + 0.85 * flicker)
     if (this.dust) {
@@ -779,6 +1016,7 @@ export class CorridorScene {
     this.resizeObserver.disconnect()
     this.sound.stopCorridorDrone(0.4)
     for (const texture of this.plateTextures) texture.dispose()
+    if (this.silhouetteTexture) this.silhouetteTexture.dispose()
     this.disposeObject(this.scene)
     this.crtPass.dispose()
     this.composer.dispose()

@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { SoundEngine } from '../audio/SoundEngine'
 import { TextureFactory } from '../scene/TextureFactory'
 import { isDocumentBackgrounded } from '../browserVisibility'
@@ -119,6 +120,44 @@ function easeInOutSine(t: number): number {
   return -(Math.cos(Math.PI * t) - 1) / 2
 }
 
+/** 道具积木：在局部坐标摆一块盒子再合批，最终只占一个 draw call */
+function propBox(
+  w: number,
+  h: number,
+  d: number,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(w, h, d)
+  geo.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(x, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(1, 1, 1),
+  ))
+  return geo
+}
+
+function propTransform(
+  geo: THREE.BufferGeometry,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+): THREE.BufferGeometry {
+  geo.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(x, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(1, 1, 1),
+  ))
+  return geo
+}
+
 /** 梦核走廊序章：独立 Three 场景，左门 CRT 故障黑场后回调，交由 App 接进入场导演层 */
 export class CorridorScene {
   private readonly canvas: HTMLCanvasElement
@@ -134,6 +173,7 @@ export class CorridorScene {
   private dressing: THREE.Group | null = null
   private fixturesBuilt = false
   private floorDressed = false
+  private propsBuilt = false
   private readyAt = 0
   private readonly scene = new THREE.Scene()
   private readonly camera: THREE.PerspectiveCamera
@@ -951,6 +991,7 @@ export class CorridorScene {
     this.buildFixtures()
     this.buildDressing()
     this.buildFloorDressing()
+    this.buildProps()
   }
 
   /** 墙面灯具：暖壁灯 / 冷应急灯 / 门楣小灯。灯具是唯一发光体，光源在构造时已建好 */
@@ -1048,6 +1089,157 @@ export class CorridorScene {
     group.add(bandL, bandR, railL, railR)
     this.scene.add(group)
     this.dressing = group
+  }
+
+  /** 沿墙的生活痕迹：翻倒的椅子、血袋输液管、行李箱、破镜、寻人启事、旧手印 */
+  private buildProps(): void {
+    if (this.propsBuilt) return
+    this.propsBuilt = true
+    const doorTex = this.textures.get('corridor-door')
+    const rustTex = this.textures.get('corridor-rust')
+    const wood = new THREE.MeshStandardMaterial({ map: doorTex, color: 0xe6d2b4, roughness: 0.85 })
+    const iron = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.6, metalness: 0.5 })
+    const leather = new THREE.MeshStandardMaterial({ color: 0x5a4234, roughness: 0.8 })
+    const bloodBag = new THREE.MeshStandardMaterial({
+      color: 0x5c0c10,
+      roughness: 0.3,
+      transparent: true,
+      opacity: 0.9,
+      emissive: 0x2a0608,
+      emissiveIntensity: 1.0,
+    })
+    const rubber = new THREE.MeshStandardMaterial({ color: 0x141614, roughness: 0.6, metalness: 0.1 })
+    const mirrorGlass = new THREE.MeshStandardMaterial({
+      map: this.textures.get('corridor-mirror'),
+      roughness: 0.2,
+      metalness: 0.4,
+      emissive: 0x05080a,
+      emissiveIntensity: 0.6,
+    })
+    const shardMat = new THREE.MeshStandardMaterial({ color: 0x6a7a82, roughness: 0.25, metalness: 0.4 })
+
+    // 1. 翻倒的椅子（左墙暖壁灯光池里）
+    const chairGeo = mergeGeometries([
+      propBox(0.42, 0.05, 0.4, 0, 0.44, 0),
+      propBox(0.04, 0.44, 0.04, -0.18, 0.22, -0.17),
+      propBox(0.04, 0.44, 0.04, 0.18, 0.22, -0.17),
+      propBox(0.04, 0.44, 0.04, -0.18, 0.22, 0.17),
+      propBox(0.04, 0.44, 0.04, 0.18, 0.22, 0.17),
+      propBox(0.04, 0.5, 0.04, -0.18, 0.7, -0.17),
+      propBox(0.04, 0.5, 0.04, 0.18, 0.7, -0.17),
+      propBox(0.34, 0.07, 0.03, 0, 0.62, -0.17),
+      propBox(0.34, 0.07, 0.03, 0, 0.8, -0.17),
+    ])
+    if (chairGeo) {
+      propTransform(chairGeo, -0.9, 0.14, -4.85, 0.12, 0.8, 1.34)
+      const chair = new THREE.Mesh(chairGeo, wood)
+      chair.castShadow = true
+      this.scene.add(chair)
+    }
+
+    // 2. 血袋与输液管（右墙冷应急灯池，像是刚被摘下扔在墙脚）
+    const bagBase = new THREE.SphereGeometry(1, 12, 9)
+    bagBase.scale(0.11, 0.15, 0.065)
+    const port = new THREE.CylinderGeometry(0.015, 0.015, 0.06, 8)
+    port.translate(0, -0.155, 0)
+    const bagGeo = mergeGeometries([bagBase, port])
+    if (bagGeo) {
+      // 一只还挂在墙上，一只被扯下来摔在地面
+      const bagHang = propTransform(bagGeo.clone(), 1.19, 1.12, -6.85, 0, 0, 0.12)
+      const bagDrop = propTransform(bagGeo.clone(), 1.0, 0.09, -6.45, 1.45, 0.5, 0.55)
+      const bags = new THREE.Mesh(mergeGeometries([bagHang, bagDrop])!, bloodBag)
+      this.scene.add(bags)
+    }
+    const hook = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.1, 0.04), iron)
+    hook.position.set(1.28, 1.38, -6.85)
+    this.scene.add(hook)
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.07, 0.04),
+      new THREE.MeshStandardMaterial({ color: 0xd9cfae, roughness: 0.9 }),
+    )
+    label.position.set(1.132, 1.11, -6.85)
+    label.rotation.y = -Math.PI / 2
+    this.scene.add(label)
+    const tube = new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
+        new THREE.Vector3(1.19, 0.96, -6.85),
+        new THREE.Vector3(1.12, 0.6, -6.78),
+        new THREE.Vector3(1.02, 0.2, -6.62),
+        new THREE.Vector3(0.86, 0.02, -6.4),
+        new THREE.Vector3(0.62, 0.015, -6.1),
+      ]), 28, 0.011, 6, false),
+      rubber,
+    )
+    this.scene.add(tube)
+    const needle = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.07, 6), iron)
+    needle.rotation.z = Math.PI / 2
+    needle.position.set(0.58, 0.012, -6.08)
+    this.scene.add(needle)
+
+    // 3. 行李箱（左墙暗处，只留轮廓）
+    const caseGeo = mergeGeometries([
+      propBox(0.52, 0.15, 0.34, 0, 0.075, 0),
+      propBox(0.52, 0.04, 0.34, 0, 0.18, -0.04, -0.3, 0, 0),
+    ])
+    if (caseGeo) {
+      propTransform(caseGeo, -0.82, 0, -8.9, 0, 0.35, 0)
+      const suitcase = new THREE.Mesh(caseGeo, leather)
+      this.scene.add(suitcase)
+    }
+    const strapGeo = mergeGeometries([
+      propBox(0.05, 0.16, 0.35, -0.14, 0.085, 0),
+      propBox(0.05, 0.16, 0.35, 0.14, 0.085, 0),
+      propBox(0.14, 0.03, 0.03, 0, 0.21, 0.19),
+    ])
+    if (strapGeo) {
+      propTransform(strapGeo, -0.82, 0, -8.9, 0, 0.35, 0)
+      const straps = new THREE.Mesh(strapGeo, iron)
+      this.scene.add(straps)
+    }
+
+    // 4. 破镜（右墙，吊灯光池边缘）
+    const frameGeo = propBox(0.66, 0.96, 0.05, 0, 0.48, 0)
+    propTransform(frameGeo, 1.255, 0, -10.6, 0, -Math.PI / 2, 0)
+    this.scene.add(new THREE.Mesh(frameGeo, iron))
+    const glassGeo = new THREE.PlaneGeometry(0.56, 0.86)
+    propTransform(glassGeo, 1.224, 0.48, -10.6, 0, -Math.PI / 2, 0)
+    this.scene.add(new THREE.Mesh(glassGeo, mirrorGlass))
+    const shardGeo = mergeGeometries([
+      propTransform(new THREE.PlaneGeometry(0.1, 0.14), 1.02, 0.005, -10.32, -Math.PI / 2, 0, 0.6),
+      propTransform(new THREE.PlaneGeometry(0.07, 0.1), 1.12, 0.005, -10.48, -Math.PI / 2, 0, -0.4),
+      propTransform(new THREE.PlaneGeometry(0.08, 0.11), 0.9, 0.005, -10.58, -Math.PI / 2, 0, 0.9),
+    ])
+    if (shardGeo) this.scene.add(new THREE.Mesh(shardGeo, shardMat))
+
+    // 5. 墙上的旧手印（右墙近壁灯处 + 左墙暗处）
+    const handMat = new THREE.MeshStandardMaterial({
+      map: this.textures.get('corridor-handprints'),
+      transparent: true,
+      roughness: 0.9,
+      depthWrite: false,
+    })
+    const handA = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.8), handMat)
+    handA.position.set(1.295, 1.3, -4.7)
+    handA.rotation.y = -Math.PI / 2
+    const handB = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.6), handMat)
+    handB.position.set(-1.295, 0.95, -8.2)
+    handB.rotation.y = Math.PI / 2
+    this.scene.add(handA, handB)
+
+    // 6. 寻人启事：右半边被撕掉，照片只剩半张脸
+    const poster = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.32, 0.43),
+      new THREE.MeshStandardMaterial({
+        map: this.textures.get('corridor-poster'),
+        transparent: true,
+        roughness: 0.92,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    )
+    poster.position.set(-1.293, 1.42, -4.35)
+    poster.rotation.y = Math.PI / 2 + 0.03
+    this.scene.add(poster)
   }
 
   /** 地面：湿亮积水、血渍拖痕、门前暖光池 */

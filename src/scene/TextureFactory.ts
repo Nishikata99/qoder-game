@@ -879,6 +879,168 @@ function drawCorridorWainscot(canvas: HTMLCanvasElement): void {
   ctx.fillRect(0, 0, w, h * 0.12)
 }
 
+function drawCorridorPoster(canvas: HTMLCanvasElement): void {
+  const ctx = getContext(canvas)
+  const w = canvas.width
+  const h = canvas.height
+  const rnd = mulberry32(1223)
+  ctx.clearRect(0, 0, w, h)
+  // 右半边被撕掉的寻人启事
+  ctx.beginPath()
+  ctx.moveTo(10, 8)
+  ctx.lineTo(w - 14, 4)
+  ctx.lineTo(w - 6, h * 0.3)
+  ctx.lineTo(w - 28, h * 0.38)
+  ctx.lineTo(w - 10, h * 0.52)
+  ctx.lineTo(w - 30, h * 0.62)
+  ctx.lineTo(w - 8, h - 12)
+  ctx.lineTo(12, h - 8)
+  ctx.closePath()
+  ctx.fillStyle = '#b7a98c'
+  ctx.fill()
+  ctx.save()
+  ctx.clip()
+  const age = ctx.createLinearGradient(0, 0, 0, h)
+  age.addColorStop(0, 'rgba(255,250,235,0.3)')
+  age.addColorStop(1, 'rgba(86,70,48,0.42)')
+  ctx.fillStyle = age
+  ctx.fillRect(0, 0, w, h)
+  for (let i = 0; i < 9; i += 1) {
+    ctx.fillStyle = `rgba(70,56,36,${0.05 + rnd() * 0.08})`
+    ctx.beginPath()
+    ctx.ellipse(rnd() * w, rnd() * h, 6 + rnd() * 26, 4 + rnd() * 16, rnd() * 3, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  // 照片区：只剩半张脸
+  ctx.fillStyle = '#211d18'
+  ctx.fillRect(26, 58, 96, 124)
+  ctx.fillStyle = '#0c0a08'
+  ctx.beginPath()
+  ctx.ellipse(74, 112, 24, 32, 0, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.beginPath()
+  ctx.moveTo(50, 182)
+  ctx.quadraticCurveTo(74, 132, 98, 182)
+  ctx.closePath()
+  ctx.fill()
+  ctx.fillStyle = 'rgba(183,169,140,0.95)'
+  ctx.beginPath()
+  ctx.moveTo(74, 60)
+  ctx.lineTo(122, 58)
+  ctx.lineTo(120, 182)
+  ctx.lineTo(74, 182)
+  ctx.closePath()
+  ctx.fill()
+  // 标题与信息行
+  ctx.fillStyle = '#2b2016'
+  ctx.font = '700 46px "SimSun", "Songti SC", serif'
+  ctx.fillText('寻 人', 136, 96)
+  ctx.font = '400 17px "SimSun", "Songti SC", serif'
+  ctx.fillStyle = 'rgba(43,32,22,0.85)'
+  ctx.fillText('小棠 · 十七岁', 136, 128)
+  ctx.fillText('走失时穿深色连衣裙', 132, 152)
+  ctx.fillStyle = 'rgba(43,32,22,0.5)'
+  for (let i = 0; i < 3; i += 1) {
+    ctx.fillRect(132, 168 + i * 16, 84 - i * 18, 2)
+  }
+  // 红章
+  ctx.strokeStyle = 'rgba(150,34,26,0.72)'
+  ctx.lineWidth = 3
+  ctx.strokeRect(150, 238, 66, 26)
+  ctx.fillStyle = 'rgba(150,34,26,0.72)'
+  ctx.font = '600 16px "SimSun", "Songti SC", serif'
+  ctx.fillText('血堂', 164, 257)
+  ctx.restore()
+}
+
+function drawCorridorHandprints(canvas: HTMLCanvasElement): void {
+  const ctx = getContext(canvas)
+  const w = canvas.width
+  const h = canvas.height
+  ctx.clearRect(0, 0, w, h)
+  const palm = (cx: number, cy: number, scale: number, alpha: number): void => {
+    ctx.fillStyle = `rgba(92,18,14,${alpha})`
+    ctx.beginPath()
+    ctx.ellipse(cx, cy, 22 * scale, 26 * scale, 0, 0, Math.PI * 2)
+    ctx.fill()
+    const fingers: ReadonlyArray<readonly [number, number, number, number]> = [
+      [-18, -26, -26, -14],
+      [-7, -32, -12, -18],
+      [4, -33, 6, -19],
+      [14, -30, 20, -16],
+      [22, -18, 30, -6],
+    ]
+    for (const [ox, oy, tx, ty] of fingers) {
+      ctx.lineCap = 'round'
+      ctx.lineWidth = 7 * scale
+      ctx.strokeStyle = `rgba(92,18,14,${alpha})`
+      ctx.beginPath()
+      ctx.moveTo(cx + ox * scale * 0.4, cy + oy * scale * 0.4)
+      ctx.lineTo(cx + tx * scale, cy + ty * scale)
+      ctx.stroke()
+    }
+  }
+  // 两枚手印，其中一枚是向下蹭开的拖痕
+  palm(78, 92, 1.15, 0.78)
+  palm(150, 150, 1.0, 0.4)
+  ctx.strokeStyle = 'rgba(52,8,8,0.22)'
+  ctx.lineCap = 'round'
+  for (let i = 0; i < 4; i += 1) {
+    ctx.lineWidth = 6 - i
+    ctx.beginPath()
+    ctx.moveTo(96 + i * 4, 150)
+    ctx.quadraticCurveTo(120 + i * 5, 196, 138 + i * 6, 238)
+    ctx.stroke()
+  }
+}
+
+function drawCorridorMirror(canvas: HTMLCanvasElement): void {
+  const ctx = getContext(canvas)
+  const w = canvas.width
+  const h = canvas.height
+  const rnd = mulberry32(1511)
+  const base = ctx.createLinearGradient(0, 0, w, h)
+  base.addColorStop(0, '#2f383d')
+  base.addColorStop(0.5, '#465258')
+  base.addColorStop(1, '#232b2e')
+  ctx.fillStyle = base
+  ctx.fillRect(0, 0, w, h)
+  // 反射到的一条暖光（吊灯）
+  const glow = ctx.createLinearGradient(w * 0.3, 0, w * 0.7, h)
+  glow.addColorStop(0, 'rgba(255,186,120,0)')
+  glow.addColorStop(0.45, 'rgba(255,186,120,0.2)')
+  glow.addColorStop(1, 'rgba(255,186,120,0)')
+  ctx.fillStyle = glow
+  ctx.fillRect(0, 0, w, h)
+  // 裂纹：主裂 + 分支
+  const crack = (x1: number, y1: number, x2: number, y2: number, jag: number): void => {
+    ctx.beginPath()
+    ctx.moveTo(x1, y1)
+    const steps = 5
+    for (let i = 1; i <= steps; i += 1) {
+      const t = i / steps
+      ctx.lineTo(x1 + (x2 - x1) * t + (rnd() - 0.5) * jag, y1 + (y2 - y1) * t + (rnd() - 0.5) * jag)
+    }
+    ctx.stroke()
+  }
+  ctx.strokeStyle = 'rgba(214,226,230,0.5)'
+  ctx.lineWidth = 1.4
+  crack(w * 0.2, 0, w * 0.55, h * 0.55, 14)
+  crack(w * 0.55, h * 0.55, w * 0.9, h, 16)
+  ctx.strokeStyle = 'rgba(214,226,230,0.32)'
+  ctx.lineWidth = 1
+  crack(w * 0.55, h * 0.55, w * 0.2, h, 10)
+  crack(w * 0.55, h * 0.55, w * 0.95, h * 0.2, 10)
+  // 缺口
+  ctx.fillStyle = '#0a0d0e'
+  ctx.beginPath()
+  ctx.moveTo(w * 0.62, h * 0.66)
+  ctx.lineTo(w * 0.78, h * 0.6)
+  ctx.lineTo(w * 0.72, h * 0.82)
+  ctx.closePath()
+  ctx.fill()
+}
+
 function drawCorridorPuddle(canvas: HTMLCanvasElement): void {
   const ctx = getContext(canvas)
   const w = canvas.width
@@ -1268,6 +1430,9 @@ export class TextureFactory {
     if (key === 'corridor-wainscot') return this.buildCanvasTexture(512, 512, (canvas) => drawCorridorWainscot(canvas))
     if (key === 'corridor-blood') return this.buildCanvasTexture(256, 256, (canvas) => drawCorridorBlood(canvas))
     if (key === 'corridor-puddle') return this.buildCanvasTexture(256, 256, (canvas) => drawCorridorPuddle(canvas))
+    if (key === 'corridor-poster') return this.buildCanvasTexture(256, 344, (canvas) => drawCorridorPoster(canvas))
+    if (key === 'corridor-handprints') return this.buildCanvasTexture(256, 256, (canvas) => drawCorridorHandprints(canvas))
+    if (key === 'corridor-mirror') return this.buildCanvasTexture(256, 384, (canvas) => drawCorridorMirror(canvas))
     if (key.startsWith('mask-')) {
       const index = Number(key.slice(5))
       return this.buildCanvasTexture(384, 384, (canvas) => {

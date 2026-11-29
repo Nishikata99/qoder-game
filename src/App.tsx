@@ -803,6 +803,7 @@ export default function App() {
     void sound.preloadEmptyClick(`${import.meta.env.BASE_URL}${sfxFiles.emptyClick}`)
     void sound.preloadCardDeal(`${import.meta.env.BASE_URL}${sfxFiles.cardDeal}`)
     void sound.preloadSupplySlide(`${import.meta.env.BASE_URL}${sfxFiles.supplyTraySlide}`)
+    void sound.preloadPlateDrop(`${import.meta.env.BASE_URL}${sfxFiles.plateDrop}`)
     // 走廊里的「开始」：解锁音频后人开始往前走，右门黑场结束才进入入场导演层
     setCorridorState('playing')
   }
@@ -834,6 +835,21 @@ export default function App() {
   function handleNewRun() {
     clearCheckpoint()
     setCheckpoint(null)
+  }
+
+  /** 暂停界面退回走廊：保留存档（右门仍可续层），引擎回到未开始状态 */
+  function backToCorridor() {
+    togglePause(false)
+    directorRef.current?.stop()
+    directorRef.current = null
+    narrativeModeRef.current = null
+    setNarrative(null)
+    cutsceneDirectorRef.current?.skip()
+    cutsceneDirectorRef.current = null
+    cutsceneActiveRef.current = false
+    clearCutsceneSeen()
+    game.reset()
+    setCorridorState('idle')
   }
 
   const pendingClueRef = useRef<readonly ClueLine[] | null>(null)
@@ -1486,6 +1502,18 @@ export default function App() {
             <MetalButton tone="ghost" onClick={() => setModal('rules')}>
               查看血契
             </MetalButton>
+            <MetalButton
+              tone="ghost"
+              onClick={() => {
+                togglePause(false)
+                beginNarrative('restart')
+              }}
+            >
+              重新开始
+            </MetalButton>
+            <MetalButton tone="ghost" onClick={backToCorridor}>
+              回到主界面
+            </MetalButton>
           </div>
         </div>
       ) : null}
@@ -1675,9 +1703,9 @@ export default function App() {
         <TrumpHandOverlay
           cards={snapshot.player.trumps}
           onClose={() => setTrumpHandOpen(false)}
-          onUse={(index) => {
+          onUse={(index, trump) => {
             setTrumpHandOpen(false)
-            game.useTrump(index)
+            game.useTrump(index, trump)
           }}
         />
       ) : null}

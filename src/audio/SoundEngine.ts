@@ -38,6 +38,8 @@ export class SoundEngine {
   private cardDealUrl: string | null = null
   private supplySlideBuffer: AudioBuffer | null = null
   private supplySlideUrl: string | null = null
+  private plateDropBuffer: AudioBuffer | null = null
+  private plateDropUrl: string | null = null
   private volume: number
 
   constructor(options: SoundEngineOptions = {}) {
@@ -615,6 +617,50 @@ export class SoundEngine {
 
 
   /**
+   * 门牌落地：Mixkit "Thin metal plate drop"（id 3158，Mixkit SFX Free License，免署名商用）。
+   * 素材主撞击在 0.231s；从 0.215s 起播让撞击落在牌触地后约 16ms。
+   * 门轴声 0.71s 接棒，这里起播 0.12s 后把牌子压到 0.38 让位。
+   */
+  playPlateDrop(): boolean {
+    const ctx = this.ensureContext()
+    if (!this.plateDropBuffer) return false
+    const t = ctx.currentTime + 0.01
+    const source = ctx.createBufferSource()
+    source.buffer = this.plateDropBuffer
+    const body = ctx.createBiquadFilter()
+    body.type = 'lowpass'
+    body.frequency.value = 6800
+    body.Q.value = 0.7
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.62, t)
+    gain.gain.setValueAtTime(0.62, t + 0.12)
+    gain.gain.linearRampToValueAtTime(0.38, t + 0.37)
+    const tail = Math.max(0.4, this.plateDropBuffer.duration - 0.215)
+    gain.gain.setValueAtTime(0.38, t + Math.max(0.37, tail - 0.08))
+    gain.gain.linearRampToValueAtTime(0.0001, t + tail)
+    source.connect(body).connect(gain).connect(this.inputNode)
+    source.start(t, 0.215)
+    source.stop(t + tail)
+    return true
+  }
+
+  async preloadPlateDrop(url: string): Promise<boolean> {
+    if (this.plateDropBuffer && this.plateDropUrl === url) return true
+    const ctx = this.ensureContext()
+    try {
+      const response = await fetch(url)
+      if (!response.ok) return false
+      this.plateDropBuffer = await ctx.decodeAudioData(await response.arrayBuffer())
+      this.plateDropUrl = url
+      return true
+    } catch {
+      this.plateDropBuffer = null
+      this.plateDropUrl = null
+      return false
+    }
+  }
+
+  /**
    * 开头推门：与左门 1.1 秒开门动画对齐。
    * 录音 0.131s 前是静音、0.802s 后是静音，所以从 0.131s 起播；
    * rate 0.7909 使 0.671s 的有效声音拉长到约 0.85s，收在门将转完时。
@@ -628,6 +674,9 @@ export class SoundEngine {
     source.playbackRate.value = 0.7909
     const gain = ctx.createGain()
     gain.gain.setValueAtTime(0.88, t)
+    // 与门扇 1.1s 同起同收：最后 120ms 淡出，避免硬切爆音
+    gain.gain.setValueAtTime(0.88, t + 0.98)
+    gain.gain.linearRampToValueAtTime(0.0001, t + 1.1)
     source.connect(gain).connect(this.inputNode)
     source.start(t, 0.131)
     source.stop(t + 1.1)
@@ -663,6 +712,8 @@ export class SoundEngine {
     this.cardDealUrl = null
     this.supplySlideBuffer = null
     this.supplySlideUrl = null
+    this.plateDropBuffer = null
+    this.plateDropUrl = null
     const ctx = this.ctx
     this.ctx = null
     this.input = null

@@ -68,9 +68,9 @@ beforeEach(() => vi.useFakeTimers())
 afterEach(() => vi.useRealTimers())
 
 describe('数字牌与目标值', () => {
-  it('血量配置为玩家 4/4/4，Boss 4/4/5', () => {
-    expect(LEVELS.map((level) => level.playerHp)).toEqual([4, 4, 4])
-    expect(LEVELS.map((level) => level.hp)).toEqual([4, 4, 5])
+  it('血量配置为玩家 2/3/4，Boss 2/4/5', () => {
+    expect(LEVELS.map((level) => level.playerHp)).toEqual([2, 3, 4])
+    expect(LEVELS.map((level) => level.hp)).toEqual([2, 4, 5])
   })
 
   it('1 固定按 1 点计，目标改变时爆牌阈值同步改变', () => {

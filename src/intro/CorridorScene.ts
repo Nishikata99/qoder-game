@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { SoundEngine } from '../audio/SoundEngine'
 import { TextureFactory } from '../scene/TextureFactory'
 import { isDocumentBackgrounded } from '../browserVisibility'
@@ -15,6 +16,34 @@ const WALK_END_Z = -10.4
 const OPEN_SECONDS = 1.1
 const GLITCH_SECONDS = 1.2
 const BLACK_SECONDS = 1.0
+
+/** 尽头一次性剪影：第一次行走、第三句独白窗口内闪现，之后本会话不再出现 */
+const SILHOUETTE_AT = 9.0
+const SILHOUETTE_UNTIL = 9.26
+const SILHOUETTE_SEEN_KEY = 'blood-ante.corridorSilhouetteSeen'
+
+/** 门牌掉落：钉子松脱 → 自由落体 → 轻弹，落地后才启动开门 */
+const PLATE_TIP_SECONDS = 0.16
+const PLATE_FALL_SECONDS = 0.46
+const PLATE_BOUNCE_SECONDS = 0.09
+const PLATE_LAND_Y = 0.014
+
+function silhouetteAlreadySeen(): boolean {
+  try {
+    return sessionStorage.getItem(SILHOUETTE_SEEN_KEY) === '1'
+  } catch {
+    // 无 sessionStorage（隐私模式）时宁可不播，避免每次进走廊都跳同一处
+    return true
+  }
+}
+
+function markSilhouetteSeen(): void {
+  try {
+    sessionStorage.setItem(SILHOUETTE_SEEN_KEY, '1')
+  } catch {
+    // 忽略：本次仍按已播处理（内存标志），不重复打扰
+  }
+}
 
 const CorridorCrtShader = {
   uniforms: {
@@ -59,7 +88,7 @@ const CorridorCrtShader = {
   `,
 }
 
-type Phase = 'loading' | 'ready' | 'walk' | 'choose' | 'glitch' | 'black' | 'done'
+type Phase = 'loading' | 'ready' | 'walk' | 'choose' | 'plate' | 'glitch' | 'black' | 'done'
 
 interface CorridorCallbacks {
   readonly onReady: () => void
@@ -97,6 +126,44 @@ function easeInOutSine(t: number): number {
   return -(Math.cos(Math.PI * t) - 1) / 2
 }
 
+/** 道具积木：在局部坐标摆一块盒子再合批，最终只占一个 draw call */
+function propBox(
+  w: number,
+  h: number,
+  d: number,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(w, h, d)
+  geo.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(x, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(1, 1, 1),
+  ))
+  return geo
+}
+
+function propTransform(
+  geo: THREE.BufferGeometry,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+): THREE.BufferGeometry {
+  geo.applyMatrix4(new THREE.Matrix4().compose(
+    new THREE.Vector3(x, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(1, 1, 1),
+  ))
+  return geo
+}
+
 /** 梦核走廊序章：独立 Three 场景，左门 CRT 故障黑场后回调，交由 App 接进入场导演层 */
 export class CorridorScene {
   private readonly canvas: HTMLCanvasElement
@@ -105,8 +172,14 @@ export class CorridorScene {
   private readonly renderer: THREE.WebGLRenderer
   private readonly textures = new TextureFactory()
   private dust: THREE.Points | null = null
-  private coneMat: THREE.MeshBasicMaterial | null = null
   private bulbMat: THREE.MeshStandardMaterial | null = null
+  private readonly wallLamp = new THREE.PointLight(0xffa45c, 8.0, 5.5, 2)
+  private readonly emergencyLamp = new THREE.PointLight(0x86b6c4, 2.6, 4.5, 2)
+  private readonly doorLamp = new THREE.PointLight(0xffb066, 2.0, 3.6, 2)
+  private dressing: THREE.Group | null = null
+  private fixturesBuilt = false
+  private floorDressed = false
+  private propsBuilt = false
   private readyAt = 0
   private readonly scene = new THREE.Scene()
   private readonly camera: THREE.PerspectiveCamera
@@ -136,11 +209,21 @@ export class CorridorScene {
   private readonly resumeLevel: number | null
   private readonly raycaster = new THREE.Raycaster()
   private readonly pointer = new THREE.Vector2()
-  private doorPlateL: THREE.Mesh | null = null
-  private doorPlateR: THREE.Mesh | null = null
+  private doorPlateL: THREE.Group | null = null
+  private doorPlateR: THREE.Group | null = null
+  private doorPlateFaceL: THREE.Mesh | null = null
+  private doorPlateFaceR: THREE.Mesh | null = null
+  private plateFall: { side: 'L' | 'R'; startY: number; baseRotZ: number; landed: boolean } | null = null
+  private plateShakeUntil = 0
+  private plateDropped: 'L' | 'R' | null = null
+  private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   private hoverDoor: 'L' | 'R' | null = null
   private startRequested = false
   private readonly plateTextures: THREE.Texture[] = []
+  private silhouette: THREE.Mesh | null = null
+  private silhouetteTexture: THREE.Texture | null = null
+  private silhouetteEnabled = false
+  private silhouetteMarked = false
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -155,20 +238,26 @@ export class CorridorScene {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.3
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.camera = new THREE.PerspectiveCamera(58, 1, 0.05, 40)
     this.camera.position.set(0, 1.6, 0)
     this.scene.fog = new THREE.FogExp2(0x030504, 0.085)
-    this.scene.add(new THREE.HemisphereLight(0x1a2018, 0x05060a, 0.22))
+    this.scene.add(new THREE.HemisphereLight(0x1a2018, 0x05060a, 0.26))
     this.lamp.position.set(0, 2.45, -12)
     this.lamp.castShadow = true
     this.lamp.shadow.mapSize.set(512, 512)
     this.lamp.shadow.bias = -0.002
     this.scene.add(this.lamp)
-    const fill = new THREE.PointLight(0x5a728f, 2.2, 10, 2)
+    const fill = new THREE.PointLight(0x5a728f, 2.6, 12, 2)
     fill.position.set(0, 2.4, -1)
     this.scene.add(fill)
+    // 左右墙面各一盏（暖壁灯 / 冷应急灯）+ 门楣小灯，构建明暗节奏；只有吊灯投影
+    this.wallLamp.position.set(-1.1, 2.0, -3.2)
+    this.emergencyLamp.position.set(1.0, 2.02, -6.8)
+    this.doorLamp.position.set(0, 2.3, -13.5)
+    this.scene.add(this.wallLamp, this.emergencyLamp, this.doorLamp)
     this.composer = new EffectComposer(this.renderer)
     this.composer.addPass(new RenderPass(this.scene, this.camera))
     this.crtPass = new ShaderPass(CorridorCrtShader)
@@ -219,6 +308,7 @@ export class CorridorScene {
       this.buildAtmosphere()
       this.buildDoorPlates()
       this.buildSealedDoor()
+      this.buildSilhouette()
       this.phase = 'ready'
       this.readyAt = this.elapsed
       this.callbacks.onReady()
@@ -247,6 +337,8 @@ export class CorridorScene {
     this.setHover(null)
     this.canvas.style.cursor = ''
     this.sound.startCorridorDrone()
+    this.silhouetteEnabled = !silhouetteAlreadySeen()
+    this.silhouetteMarked = false
     this.phase = 'walk'
     this.phaseTime = 0
     this.walkLineIndex = 0
@@ -274,21 +366,34 @@ export class CorridorScene {
     if (side === 'R' && this.resumeLevel === null) return
     this.setHover(null)
     this.callbacks.onDoorChosen()
+    const plate = side === 'L' ? this.doorPlateL : this.doorPlateR
+    if (!plate) {
+      this.beginDoorOpen(side)
+      return
+    }
+    // 牌子先松脱掉落，落地后才轮到门
+    this.plateFall = { side, startY: plate.position.y, baseRotZ: plate.rotation.z, landed: false }
+    this.plateShakeUntil = 0
+    this.phase = 'plate'
+    this.phaseTime = 0
+  }
+
+  /** 牌落地后的原开门序列：门扇转开 1.1s + CRT 故障 */
+  private beginDoorOpen(side: 'L' | 'R'): void {
     if (side === 'R') {
-      // 右门复用左门的开门演出：门扇转开 1.1s + CRT 故障，黑场交给 App 层的模糊睁眼
       this.resumeAfterOpen = true
+      this.openFrom = this.doorPivotR?.rotation.y ?? 0
+      this.phase = 'glitch'
+      this.phaseTime = 0
       this.sound.playIntroDoor()
       this.sound.playTinnitus()
       this.sound.setCorridorDroneLevel(3.2, 0.6)
-      this.phase = 'glitch'
-      this.phaseTime = 0
-      this.openFrom = this.doorPivotR?.rotation.y ?? 0
       return
     }
     this.callbacks.onNewRun()
+    this.openFrom = this.doorPivotL?.rotation.y ?? 0
     this.phase = 'glitch'
     this.phaseTime = 0
-    this.openFrom = this.doorPivotL?.rotation.y ?? 0
     this.sound.playIntroDoor()
     this.sound.playTinnitus()
     this.sound.setCorridorDroneLevel(3.2, 0.6)
@@ -336,8 +441,8 @@ export class CorridorScene {
       const material = mesh?.material
       if (material instanceof THREE.MeshBasicMaterial) material.color.setHex(active ? 0xffdfae : base)
     }
-    apply(this.doorPlateL, this.hoverDoor === 'L', 0xc9bda0)
-    apply(this.doorPlateR, this.hoverDoor === 'R' && this.resumeLevel !== null, 0xc9bda0)
+    apply(this.doorPlateFaceL, this.hoverDoor === 'L', 0xc9bda0)
+    apply(this.doorPlateFaceR, this.hoverDoor === 'R' && this.resumeLevel !== null, 0xc9bda0)
   }
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
@@ -367,12 +472,34 @@ export class CorridorScene {
 
   /** 门楣铜牌：左门写新局入口，右门按存档有无写「继续」或封条 */
   private buildDoorPlates(): void {
-    this.doorPlateL = this.makeDoorPlate('左门', '血色底注', -0.85, 76)
-    if (this.resumeLevel !== null) {
-      this.doorPlateR = this.makeDoorPlate('右门', `继续第 ${this.resumeLevel} 层`, 0.85, 56, 0.64)
-    } else {
-      this.doorPlateR = this.makeSealedPlate(0.85)
+    const left = this.makeDoorPlate('左门', '血色底注', -0.85, 76)
+    if (left) {
+      this.doorPlateL = left.group
+      this.doorPlateFaceL = left.face
+      this.addPlateNail('L', left.group.position.x)
     }
+    const right = this.resumeLevel !== null
+      ? this.makeDoorPlate('右门', `继续第 ${this.resumeLevel} 层`, 0.85, 56, 0.64)
+      : this.makeSealedPlate(0.85)
+    if (right) {
+      this.doorPlateR = right.group
+      this.doorPlateFaceR = right.face
+      this.addPlateNail('R', right.group.position.x)
+    }
+  }
+
+  /** 钉子留在门扇上：牌掉之后它会随门转开 */
+  private addPlateNail(side: 'L' | 'R', worldX: number): void {
+    const pivot = side === 'L' ? this.doorPivotL : this.doorPivotR
+    if (!pivot) return
+    const nail = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.011, 0.011, 0.022, 8),
+      new THREE.MeshStandardMaterial({ map: this.textures.get('corridor-rust'), roughness: 0.5, metalness: 0.6 }),
+    )
+    nail.rotation.x = Math.PI / 2
+    pivot.updateWorldMatrix(true, false)
+    nail.position.copy(pivot.worldToLocal(new THREE.Vector3(worldX, 2.128, -13.845)))
+    pivot.add(nail)
   }
 
   private makeDoorPlate(
@@ -381,7 +508,7 @@ export class CorridorScene {
     x: number,
     mainSize = 92,
     width = 0.54,
-  ): THREE.Mesh | null {
+  ): { group: THREE.Group; face: THREE.Mesh } | null {
     const canvas = document.createElement('canvas')
     canvas.width = 512
     canvas.height = 232
@@ -405,15 +532,16 @@ export class CorridorScene {
     ctx.fillStyle = '#ecd9ae'
     ctx.font = `600 ${mainSize}px "SimSun", "Songti SC", serif`
     ctx.fillText(name, canvas.width / 2, 178)
-    const mesh = this.makePlateMesh(canvas, width, 0.245)
-    if (!mesh) return null
-    mesh.position.set(x, 2.02, -13.86)
-    this.scene.add(mesh)
-    return mesh
+    const created = this.makePlateMesh(canvas, width, 0.245, 0.055)
+    if (!created) return null
+    // 组原点在偏心钉上，牌面从钉下悬垂，摆动才是绕钉子转
+    created.group.position.set(x + 0.055, 2.128, -13.86)
+    this.scene.add(created.group)
+    return created
   }
 
   /** 封死门牌：旧门牌被涂掉，压上红漆「封」 */
-  private makeSealedPlate(x: number): THREE.Mesh | null {
+  private makeSealedPlate(x: number): { group: THREE.Group; face: THREE.Mesh } | null {
     const canvas = document.createElement('canvas')
     canvas.width = 512
     canvas.height = 232
@@ -443,11 +571,11 @@ export class CorridorScene {
     ctx.fillStyle = '#93372a'
     ctx.font = '700 128px "SimSun", "Songti SC", serif'
     ctx.fillText('封', canvas.width / 2, 194)
-    const mesh = this.makePlateMesh(canvas, 0.54, 0.245)
-    if (!mesh) return null
-    mesh.position.set(x, 2.02, -13.86)
-    this.scene.add(mesh)
-    return mesh
+    const created = this.makePlateMesh(canvas, 0.54, 0.245, 0.05)
+    if (!created) return null
+    created.group.position.set(x + 0.05, 2.128, -13.86)
+    this.scene.add(created.group)
+    return created
   }
 
   /** 无存档：右门钉板 + X 封条 + 铁链挂锁；有存档时直接跳过 */
@@ -504,6 +632,246 @@ export class CorridorScene {
     }
   }
 
+  /**
+   * 小棠剪影：手绘 CanvasTexture 黑卡（7.6 头身女性比例），立在双门缝前。
+   * 只在第一次行走的独白窗口里可见，靠身后亮墙形成负形；不参与光照与投影。
+   */
+  private buildSilhouette(): void {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1024
+    canvas.height = 2048
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.scale(2, 2)
+
+    // 坐标基于 512×1024：头顶 46，脚底 1002，头高约 127（7.5 头身）
+    const paths: Path2D[] = []
+    const add = (build: (p: Path2D) => void): void => {
+      const path = new Path2D()
+      build(path)
+      paths.push(path)
+    }
+
+    // 及肩长发（略宽于头骨，发梢带波浪）
+    add((p) => {
+      p.moveTo(256, 46)
+      p.bezierCurveTo(212, 46, 196, 76, 194, 112)
+      p.bezierCurveTo(192, 152, 198, 206, 204, 244)
+      p.bezierCurveTo(208, 262, 218, 272, 230, 276)
+      p.quadraticCurveTo(240, 268, 246, 280)
+      p.quadraticCurveTo(254, 266, 262, 280)
+      p.quadraticCurveTo(270, 267, 278, 278)
+      p.quadraticCurveTo(286, 266, 292, 272)
+      p.bezierCurveTo(302, 266, 308, 256, 310, 242)
+      p.bezierCurveTo(316, 204, 320, 152, 318, 112)
+      p.bezierCurveTo(316, 76, 300, 46, 256, 46)
+    })
+    // 头部（颅顶到下巴 127px，宽 84px）
+    add((p) => {
+      p.moveTo(256, 179)
+      p.bezierCurveTo(238, 177, 222, 164, 216, 148)
+      p.bezierCurveTo(209, 128, 210, 106, 217, 90)
+      p.bezierCurveTo(225, 66, 240, 52, 256, 52)
+      p.bezierCurveTo(272, 52, 287, 66, 295, 90)
+      p.bezierCurveTo(302, 106, 303, 128, 296, 148)
+      p.bezierCurveTo(290, 164, 274, 177, 256, 179)
+    })
+    // 颈
+    add((p) => {
+      p.moveTo(240, 170)
+      p.lineTo(272, 170)
+      p.lineTo(276, 212)
+      p.lineTo(236, 212)
+      p.closePath()
+    })
+    // 躯干 + 及膝连衣裙（肩 176、腰 120、下摆 232 宽）
+    add((p) => {
+      p.moveTo(236, 200)
+      p.bezierCurveTo(208, 203, 178, 211, 158, 228)
+      p.bezierCurveTo(148, 236, 144, 247, 147, 260)
+      p.bezierCurveTo(156, 288, 182, 320, 196, 352)
+      p.bezierCurveTo(186, 380, 176, 404, 172, 430)
+      p.bezierCurveTo(158, 490, 150, 600, 140, 698)
+      p.lineTo(372, 698)
+      p.bezierCurveTo(362, 600, 354, 490, 340, 430)
+      p.bezierCurveTo(336, 404, 326, 380, 316, 352)
+      p.bezierCurveTo(330, 320, 356, 288, 365, 260)
+      p.bezierCurveTo(368, 247, 364, 236, 354, 228)
+      p.bezierCurveTo(334, 211, 304, 203, 276, 200)
+      p.closePath()
+    })
+    // 手臂（贴体下垂，肘部与躯干留缝）
+    add((p) => {
+      p.moveTo(146, 238)
+      p.bezierCurveTo(155, 304, 162, 354, 166, 402)
+      p.bezierCurveTo(168, 444, 172, 488, 175, 518)
+      p.lineTo(193, 520)
+      p.bezierCurveTo(191, 488, 187, 444, 185, 402)
+      p.bezierCurveTo(181, 354, 178, 304, 170, 238)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(366, 238)
+      p.bezierCurveTo(357, 304, 350, 354, 346, 402)
+      p.bezierCurveTo(344, 444, 340, 488, 337, 518)
+      p.lineTo(319, 520)
+      p.bezierCurveTo(321, 488, 325, 444, 327, 402)
+      p.bezierCurveTo(331, 354, 334, 304, 342, 238)
+      p.closePath()
+    })
+    // 小腿（膝以下，膝间距约 4cm）
+    add((p) => {
+      p.moveTo(200, 694)
+      p.bezierCurveTo(199, 724, 205, 752, 209, 786)
+      p.bezierCurveTo(205, 792, 204, 800, 205, 812)
+      p.bezierCurveTo(208, 860, 210, 908, 210, 964)
+      p.lineTo(236, 964)
+      p.bezierCurveTo(238, 908, 239, 860, 240, 812)
+      p.bezierCurveTo(241, 800, 242, 792, 240, 786)
+      p.bezierCurveTo(244, 752, 251, 724, 252, 694)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(312, 694)
+      p.bezierCurveTo(313, 724, 307, 752, 303, 786)
+      p.bezierCurveTo(307, 792, 308, 800, 307, 812)
+      p.bezierCurveTo(304, 860, 302, 908, 302, 964)
+      p.lineTo(276, 964)
+      p.bezierCurveTo(274, 908, 273, 860, 272, 812)
+      p.bezierCurveTo(271, 800, 270, 792, 272, 786)
+      p.bezierCurveTo(268, 752, 261, 724, 260, 694)
+      p.closePath()
+    })
+    // 双脚（正面小三角，脚尖略外八）
+    add((p) => {
+      p.moveTo(210, 962)
+      p.lineTo(236, 962)
+      p.lineTo(244, 1002)
+      p.lineTo(204, 1002)
+      p.closePath()
+    })
+    add((p) => {
+      p.moveTo(302, 962)
+      p.lineTo(276, 962)
+      p.lineTo(268, 1002)
+      p.lineTo(308, 1002)
+      p.closePath()
+    })
+
+    ctx.fillStyle = '#050403'
+    // 先做一层 1.2px 羽化边缘，避免 CRT 扫描线下出现硬锯齿；再叠一层实心
+    ctx.filter = 'blur(1.2px)'
+    for (const path of paths) ctx.fill(path)
+    ctx.filter = 'none'
+    for (const path of paths) ctx.fill(path)
+
+    // 飞散发丝：细线，只画在线条层
+    const strands: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+      [200, 128, 184, 156, 192, 198],
+      [198, 206, 186, 228, 198, 252],
+      [314, 132, 330, 162, 320, 202],
+      [316, 204, 328, 226, 316, 250],
+    ]
+    ctx.strokeStyle = '#050403'
+    ctx.lineWidth = 2
+    ctx.lineCap = 'round'
+    const strokeStrands = (): void => {
+      for (const [x1, y1, cx, cy, x2, y2] of strands) {
+        ctx.beginPath()
+        ctx.moveTo(x1, y1)
+        ctx.quadraticCurveTo(cx, cy, x2, y2)
+        ctx.stroke()
+      }
+    }
+    ctx.filter = 'blur(0.8px)'
+    strokeStrands()
+    ctx.filter = 'none'
+    strokeStrands()
+
+    const texture = new THREE.CanvasTexture(canvas)
+    texture.colorSpace = THREE.SRGBColorSpace
+    texture.anisotropy = 4
+    this.silhouetteTexture = texture
+    const material = new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+      fog: false,
+    })
+    // 画布人物高 956/1024，1.64m 卡面对应约 1.53m 身高，脚底贴地
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.82, 1.64), material)
+    // 画在体积光锥之后，否则加色光锥会把她提亮成灰影
+    mesh.renderOrder = 1
+    mesh.position.set(0, 0.7847, -13.6)
+    mesh.visible = false
+    this.silhouette = mesh
+    this.scene.add(mesh)
+  }
+
+  /** 单钉悬挂的慢摆：左右相位错开，悬停时摆幅略大；掉落中的那块交给 updatePlateDrop */
+  private updatePlateSway(): void {
+    const t = this.elapsed
+    const falling = this.plateFall?.side ?? null
+    const sway = (plate: THREE.Group | null, side: 'L' | 'R', baseTilt: number, phase: number): void => {
+      if (!plate || falling === side || this.plateDropped === side) return
+      if (this.reducedMotion) {
+        plate.rotation.z = baseTilt
+        plate.rotation.x = 0
+        return
+      }
+      const hovered = this.hoverDoor === side && (side === 'L' || this.resumeLevel !== null)
+      const amp = hovered ? 0.05 : 0.032
+      plate.rotation.z = baseTilt + Math.sin(t * 0.85 + phase) * amp + Math.sin(t * 2.7 + phase) * 0.004
+      plate.rotation.x = Math.sin(t * 0.6 + phase * 1.7) * 0.007
+    }
+    sway(this.doorPlateL, 'L', 0.055, 0.3)
+    sway(this.doorPlateR, 'R', 0.085, 1.9)
+  }
+
+  /** 牌子的掉落：向外松脱 → 重力下坠并翻面 → 轻弹一次 → 启动开门 */
+  private updatePlateDrop(): void {
+    const fall = this.plateFall
+    if (!fall) return
+    const plate = fall.side === 'L' ? this.doorPlateL : this.doorPlateR
+    if (!plate) return
+    const t = this.phaseTime
+    const tip = this.reducedMotion ? 0.05 : PLATE_TIP_SECONDS
+    const air = this.reducedMotion ? 0.22 : PLATE_FALL_SECONDS
+    const bounce = this.reducedMotion ? 0 : PLATE_BOUNCE_SECONDS
+    if (t < tip) {
+      const p = t / tip
+      plate.rotation.x = -0.28 * p
+      plate.rotation.z = fall.baseRotZ + 0.02 * p
+      return
+    }
+    if (t < tip + air) {
+      const p = (t - tip) / air
+      plate.position.y = fall.startY + (PLATE_LAND_Y - fall.startY) * p * p
+      plate.rotation.x = -0.28 - (Math.PI / 2 - 0.28) * p
+      plate.rotation.z = fall.baseRotZ + 0.02 + 0.12 * p
+      return
+    }
+    if (!fall.landed) {
+      fall.landed = true
+      this.plateShakeUntil = t + 0.14
+      this.sound.playPlateDrop()
+    }
+    if (t < tip + air + bounce) {
+      const p = (t - tip - air) / bounce
+      const k = Math.sin(Math.min(1, p) * Math.PI)
+      plate.position.y = PLATE_LAND_Y + k * 0.045
+      plate.rotation.x = -Math.PI / 2 + k * 0.05
+      return
+    }
+    plate.position.y = PLATE_LAND_Y
+    plate.rotation.x = -Math.PI / 2 + 0.02
+    const side = fall.side
+    this.plateDropped = side
+    this.plateFall = null
+    this.beginDoorOpen(side)
+  }
+
   /** ready 阶段的坏灯频闪：每 2.4s 一个窗口，多数窗口抽一次 3 连短灭 */
   private readyFlicker(): number {
     const hash = (n: number): number => {
@@ -523,18 +891,32 @@ export class CorridorScene {
     return 0.82 + hash(index + Math.floor(t * 40)) * 0.18
   }
 
-  private makePlateMesh(canvas: HTMLCanvasElement, width: number, height: number): THREE.Mesh | null {
+  private makePlateMesh(
+    canvas: HTMLCanvasElement,
+    width: number,
+    height: number,
+    nailBias = 0.05,
+  ): { group: THREE.Group; face: THREE.Mesh } | null {
     const texture = new THREE.CanvasTexture(canvas)
     texture.colorSpace = THREE.SRGBColorSpace
     texture.anisotropy = 4
     this.plateTextures.push(texture)
-    const material = new THREE.MeshBasicMaterial({
+    const faceMaterial = new THREE.MeshBasicMaterial({
       map: texture,
       transparent: true,
       toneMapped: false,
       depthWrite: false,
     })
-    return new THREE.Mesh(new THREE.PlaneGeometry(width, height), material)
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(width, height), faceMaterial)
+    face.position.set(-nailBias, -height / 2 - 0.004, 0.017)
+    const back = new THREE.Mesh(
+      new THREE.BoxGeometry(width, height, 0.018),
+      new THREE.MeshStandardMaterial({ color: 0x1d1510, roughness: 0.75, metalness: 0.35 }),
+    )
+    back.position.set(-nailBias, -height / 2 - 0.004, 0.008)
+    const group = new THREE.Group()
+    group.add(back, face)
+    return { group, face }
   }
 
   private readonly tick = (ts: number): void => {
@@ -556,7 +938,8 @@ export class CorridorScene {
     // 呼吸浮动 + 随机游走抖动（比逐帧白噪声柔和）
     this.jitterY = THREE.MathUtils.clamp(this.jitterY + (Math.random() - 0.5) * 0.0012, -0.012, 0.012)
     const breathe = Math.sin(this.elapsed * 2.1) * 0.012 + this.jitterY
-    const glitch = this.crtPass.uniforms.glitch!.value as number
+    let glitch = this.crtPass.uniforms.glitch!.value as number
+    let lampDip = 1
     // 未开局时吊灯接触不良：按时间窗随机抽 3 连短灭，点击起步后回到稳定
     const flicker = this.phase === 'ready' ? this.readyFlicker() : 1
 
@@ -571,8 +954,37 @@ export class CorridorScene {
       // 紧张张望：左右门、天花板缓慢游移，最后 1.2s 缓慢回正
       const recentre = THREE.MathUtils.smoothstep(this.phaseTime, WALK_SECONDS - 1.3, WALK_SECONDS - 0.1)
       const amp = 1 - recentre
-      const targetX = (Math.sin(this.elapsed * 0.55) * 0.5 + Math.sin(this.elapsed * 0.23 + 1.1) * 0.3) * 4 * amp
-      const targetY = 1.5 + (Math.sin(this.elapsed * 0.42 + 0.7) * 0.5 + Math.sin(this.elapsed * 0.19) * 0.3) * 2.5 * amp
+      let targetX = (Math.sin(this.elapsed * 0.55) * 0.5 + Math.sin(this.elapsed * 0.23 + 1.1) * 0.3) * 4 * amp
+      let targetY = 1.5 + (Math.sin(this.elapsed * 0.42 + 0.7) * 0.5 + Math.sin(this.elapsed * 0.19) * 0.3) * 2.5 * amp
+
+      // 尽头剪影：独白「两扇门……」期间把视线收回门缝，闪现前后各做一次坏灯
+      if (this.silhouetteEnabled) {
+        const lookBias = THREE.MathUtils.smoothstep(this.phaseTime, 8.3, 8.9) *
+          (1 - THREE.MathUtils.smoothstep(this.phaseTime, 9.9, 10.5))
+        targetX *= 1 - lookBias
+        targetY = targetY * (1 - lookBias) + 0.95 * lookBias
+        if (!this.silhouetteMarked && this.phaseTime >= SILHOUETTE_AT && this.phaseTime < SILHOUETTE_UNTIL + 0.05) {
+          this.silhouetteMarked = true
+          markSilhouetteSeen()
+        }
+        if (this.phaseTime >= SILHOUETTE_AT - 0.16 && this.phaseTime < SILHOUETTE_AT) lampDip = 0.35
+        if (this.phaseTime >= SILHOUETTE_UNTIL && this.phaseTime < SILHOUETTE_UNTIL + 0.1) lampDip = 0.45
+        const showEdge = this.phaseTime - SILHOUETTE_AT
+        const hideEdge = this.phaseTime - SILHOUETTE_UNTIL
+        let flash = 0
+        if (showEdge >= 0 && showEdge < 0.06) flash = 0.55 * (1 - showEdge / 0.06)
+        if (hideEdge >= 0 && hideEdge < 0.06) flash = Math.max(flash, 0.4 * (1 - hideEdge / 0.06))
+        this.crtPass.uniforms.glitch!.value = flash
+        glitch = flash
+      } else {
+        this.crtPass.uniforms.glitch!.value = 0
+        glitch = 0
+      }
+      if (this.silhouette) {
+        this.silhouette.visible = this.silhouetteEnabled &&
+          this.phaseTime >= SILHOUETTE_AT && this.phaseTime < SILHOUETTE_UNTIL
+      }
+
       const k = Math.min(1, dt * 1.6)
       this.gazeX += (targetX - this.gazeX) * k
       this.gazeY += (targetY - this.gazeY) * k
@@ -589,6 +1001,18 @@ export class CorridorScene {
       this.gazeX += (0 - this.gazeX) * k
       this.gazeY += (1.5 - this.gazeY) * k
       this.camera.lookAt(this.gazeX, this.gazeY, -14)
+    } else if (this.phase === 'plate') {
+      this.camera.position.y = 1.6 + breathe
+      const k = Math.min(1, dt * 1.6)
+      this.gazeX += (0 - this.gazeX) * k
+      this.gazeY += (1.5 - this.gazeY) * k
+      this.camera.lookAt(this.gazeX, this.gazeY, -14)
+      // 落地瞬间的细碎震屏
+      if (this.phaseTime < this.plateShakeUntil) {
+        const decay = (this.plateShakeUntil - this.phaseTime) / 0.14
+        this.camera.position.y += (Math.random() - 0.5) * 0.014 * decay
+      }
+      this.updatePlateDrop()
     } else if (this.phase === 'glitch') {
       const t = Math.min(1, this.phaseTime / GLITCH_SECONDS)
       this.crtPass.uniforms.glitch!.value = t
@@ -620,9 +1044,10 @@ export class CorridorScene {
       }
     }
 
-    this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker
+    if (this.silhouette && this.phase !== 'walk') this.silhouette.visible = false
+    this.updatePlateSway()
+    this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker * lampDip
     if (this.bulbMat) this.bulbMat.emissiveIntensity = 4 * (0.12 + 0.88 * flicker)
-    if (this.coneMat) this.coneMat.opacity = 0.045 * (0.15 + 0.85 * flicker)
     if (this.dust) {
       this.dust.rotation.y = Math.sin(this.elapsed * 0.05) * 0.03
       this.dust.position.y = Math.sin(this.elapsed * 0.3) * 0.05
@@ -634,7 +1059,7 @@ export class CorridorScene {
   private retexture(root: THREE.Object3D): void {
     const wallTex = this.textures.get('corridor-wall')
     wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping
-    wallTex.repeat.set(4, 1)
+    wallTex.repeat.set(2, 10)
     const floorTex = this.textures.get('corridor-floor')
     floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping
     floorTex.repeat.set(2, 12)
@@ -657,20 +1082,22 @@ export class CorridorScene {
       object.castShadow = true
       object.receiveShadow = true
       if (!(object.material instanceof THREE.Material)) return
+      // glb 里同名材质会带 .001/.002 后缀，必须按前缀匹配
       const name = object.material.name
-      if (name === 'MAT_Wall_Peeling' || name === 'MAT_Wall_Stain') {
+      if (!name) return
+      if (name.startsWith('MAT_Wall_Peeling') || name.startsWith('MAT_Wall_Stain')) {
         replaced.add(object.material)
         object.material = wallMat
-      } else if (name === 'MAT_Floor_Damp') {
+      } else if (name.startsWith('MAT_Floor_Damp')) {
         replaced.add(object.material)
         object.material = floorMat
-      } else if (name === 'MAT_Ceiling') {
+      } else if (name.startsWith('MAT_Ceiling')) {
         replaced.add(object.material)
         object.material = ceilMat
-      } else if (name === 'MAT_Door_Wood' || name === 'MAT_Door_Wood_B') {
+      } else if (name.startsWith('MAT_Door_Wood')) {
         replaced.add(object.material)
         object.material = doorMat
-      } else if (name === 'MAT_Frame' || name === 'MAT_RustPipe') {
+      } else if (name.startsWith('MAT_Frame') || name.startsWith('MAT_RustPipe')) {
         replaced.add(object.material)
         object.material = rustMat
       }
@@ -679,20 +1106,6 @@ export class CorridorScene {
   }
 
   private buildAtmosphere(): void {
-    const coneGeo = new THREE.ConeGeometry(1.1, 2.45, 24, 1, true)
-    const coneMat = new THREE.MeshBasicMaterial({
-      color: 0xffc084,
-      transparent: true,
-      opacity: 0.045,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    })
-    const cone = new THREE.Mesh(coneGeo, coneMat)
-    this.coneMat = coneMat
-    cone.position.set(0, 1.22, -12)
-    this.scene.add(cone)
-
     const count = 120
     const positions = new Float32Array(count * 3)
     for (let i = 0; i < count; i += 1) {
@@ -704,29 +1117,337 @@ export class CorridorScene {
     dustGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
     const dustMat = new THREE.PointsMaterial({
       color: 0x9a8f7a,
-      size: 0.02,
+      map: this.textures.get('dust'),
+      size: 0.035,
       transparent: true,
-      opacity: 0.35,
+      opacity: 0.3,
       depthWrite: false,
     })
     this.dust = new THREE.Points(dustGeo, dustMat)
     this.scene.add(this.dust)
 
-    // 积水：只借吊灯反光的湿亮斑
-    const puddleMat = new THREE.MeshStandardMaterial({ color: 0x0a0d0c, roughness: 0.08, metalness: 0.55 })
-    for (const [x, z, sx, sz] of [
-      [-0.45, -3.2, 0.7, 1.1],
-      [0.5, -7.6, 0.9, 1.4],
-      [-0.2, -11.2, 0.6, 0.8],
-    ] as const) {
-      const puddle = new THREE.Mesh(new THREE.PlaneGeometry(sx, sz), puddleMat)
-      puddle.rotation.x = -Math.PI / 2
-      puddle.position.set(x, 0.006, z)
-      puddle.receiveShadow = true
-      this.scene.add(puddle)
-    }
+    this.buildFixtures()
+    this.buildDressing()
+    this.buildFloorDressing()
+    this.buildProps()
   }
 
+  /** 墙面灯具：暖壁灯 / 冷应急灯 / 门楣小灯。灯具是唯一发光体，光源在构造时已建好 */
+  private buildFixtures(): void {
+    if (this.fixturesBuilt) return
+    this.fixturesBuilt = true
+    const rustTex = this.textures.get('corridor-rust')
+    const iron = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.62, metalness: 0.45 })
+    const warmLens = new THREE.MeshStandardMaterial({ color: 0x1c1309, emissive: 0xffa457, emissiveIntensity: 1.8, roughness: 0.6 })
+    const coldLens = new THREE.MeshStandardMaterial({ color: 0x0d1512, emissive: 0x86b6c4, emissiveIntensity: 1.0, roughness: 0.6 })
+    const doorLens = new THREE.MeshStandardMaterial({ color: 0x1c1309, emissive: 0xffb066, emissiveIntensity: 1.6, roughness: 0.6 })
+
+    // 左墙暖壁灯：悬臂 + 锥形罩 + 灯泡（立体件，侧面看不会成霓虹条）
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.2), iron)
+    arm.position.set(-1.24, 2.2, -3.2)
+    const shade = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.16, 16, 1, true), iron)
+    shade.position.set(-1.12, 2.12, -3.2)
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 8), warmLens)
+    bulb.position.set(-1.12, 2.05, -3.2)
+
+    // 右墙应急灯：铁盒 + 朝走廊的发光片
+    const ebox = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.12), iron)
+    ebox.position.set(1.24, 2.05, -6.8)
+    const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.07), coldLens)
+    lens.position.set(1.148, 2.05, -6.8)
+    lens.rotation.y = -Math.PI / 2
+
+    const hood = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.09, 0.16), iron)
+    hood.position.set(0, 2.56, -14.62)
+    const doorPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.05), doorLens)
+    doorPanel.position.set(0, 2.52, -14.53)
+
+    this.scene.add(arm, shade, bulb, ebox, lens, hood, doorPanel)
+  }
+
+  /** 墙裙 + 压条 + 顶梁 + 顶面风管：只加装饰几何，不改 glb */
+  private buildDressing(): void {
+    if (this.dressing) return
+    const group = new THREE.Group()
+
+    const wainTex = this.textures.get('corridor-wainscot')
+    wainTex.wrapS = wainTex.wrapT = THREE.RepeatWrapping
+    wainTex.repeat.set(10, 1)
+    const wainMat = new THREE.MeshStandardMaterial({
+      map: wainTex,
+      bumpMap: wainTex,
+      bumpScale: 0.018,
+      roughness: 0.92,
+    })
+
+    const doorTex = this.textures.get('corridor-door')
+    const beamTex = doorTex.clone()
+    beamTex.wrapS = beamTex.wrapT = THREE.RepeatWrapping
+    beamTex.repeat.set(3, 1)
+    beamTex.needsUpdate = true
+    const trimMat = new THREE.MeshStandardMaterial({ map: beamTex, roughness: 0.78 })
+
+    const rustTex = this.textures.get('corridor-rust')
+    const ductMat = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.6, metalness: 0.5 })
+
+    const bandGeo = new THREE.PlaneGeometry(17.9, 0.74)
+    const bandL = new THREE.Mesh(bandGeo, wainMat)
+    bandL.position.set(-1.305, 0.55, -6.0)
+    bandL.rotation.y = Math.PI / 2
+    const bandR = new THREE.Mesh(bandGeo, wainMat)
+    bandR.position.set(1.305, 0.55, -6.0)
+    bandR.rotation.y = -Math.PI / 2
+
+    const railGeo = new THREE.BoxGeometry(0.055, 0.05, 17.9)
+    const railL = new THREE.Mesh(railGeo, trimMat)
+    railL.position.set(-1.30, 0.945, -6.0)
+    const railR = new THREE.Mesh(railGeo, trimMat)
+    railR.position.set(1.30, 0.945, -6.0)
+
+    const beamGeo = new THREE.BoxGeometry(2.62, 0.14, 0.18)
+    for (const z of [0.6, -4.4, -9.4]) {
+      const beam = new THREE.Mesh(beamGeo, trimMat)
+      beam.position.set(0, 2.9, z)
+      group.add(beam)
+    }
+
+    // 左侧顶面风管（走在横梁下方，避开吊灯绳）
+    const duct = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 17.4, 12, 1, true), ductMat)
+    duct.rotation.x = Math.PI / 2
+    duct.position.set(-0.92, 2.7, -6.0)
+    group.add(duct)
+    const collarGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.06, 12, 1, true)
+    for (const z of [0.4, -6.0, -12.4]) {
+      const collar = new THREE.Mesh(collarGeo, ductMat)
+      collar.rotation.x = Math.PI / 2
+      collar.position.set(-0.92, 2.7, z)
+      group.add(collar)
+    }
+
+    group.add(bandL, bandR, railL, railR)
+    this.scene.add(group)
+    this.dressing = group
+  }
+
+  /** 沿墙的生活痕迹：翻倒的椅子、血袋输液管、行李箱、破镜、寻人启事、旧手印 */
+  private buildProps(): void {
+    if (this.propsBuilt) return
+    this.propsBuilt = true
+    const doorTex = this.textures.get('corridor-door')
+    const rustTex = this.textures.get('corridor-rust')
+    const wood = new THREE.MeshStandardMaterial({ map: doorTex, color: 0xe6d2b4, roughness: 0.85 })
+    const iron = new THREE.MeshStandardMaterial({ map: rustTex, roughness: 0.6, metalness: 0.5 })
+    const leather = new THREE.MeshStandardMaterial({ color: 0x5a4234, roughness: 0.8 })
+    const bloodBag = new THREE.MeshStandardMaterial({
+      color: 0x5c0c10,
+      roughness: 0.3,
+      transparent: true,
+      opacity: 0.9,
+      emissive: 0x2a0608,
+      emissiveIntensity: 1.0,
+    })
+    const rubber = new THREE.MeshStandardMaterial({ color: 0x141614, roughness: 0.6, metalness: 0.1 })
+    const mirrorGlass = new THREE.MeshStandardMaterial({
+      map: this.textures.get('corridor-mirror'),
+      roughness: 0.2,
+      metalness: 0.4,
+      emissive: 0x05080a,
+      emissiveIntensity: 0.6,
+    })
+    const shardMat = new THREE.MeshStandardMaterial({ color: 0x6a7a82, roughness: 0.25, metalness: 0.4 })
+
+    // 1. 翻倒的椅子（左墙暖壁灯光池里）
+    const chairGeo = mergeGeometries([
+      propBox(0.42, 0.05, 0.4, 0, 0.44, 0),
+      propBox(0.04, 0.44, 0.04, -0.18, 0.22, -0.17),
+      propBox(0.04, 0.44, 0.04, 0.18, 0.22, -0.17),
+      propBox(0.04, 0.44, 0.04, -0.18, 0.22, 0.17),
+      propBox(0.04, 0.44, 0.04, 0.18, 0.22, 0.17),
+      propBox(0.04, 0.5, 0.04, -0.18, 0.7, -0.17),
+      propBox(0.04, 0.5, 0.04, 0.18, 0.7, -0.17),
+      propBox(0.34, 0.07, 0.03, 0, 0.62, -0.17),
+      propBox(0.34, 0.07, 0.03, 0, 0.8, -0.17),
+    ])
+    if (chairGeo) {
+      propTransform(chairGeo, -0.9, 0.14, -4.85, 0.12, 0.8, 1.34)
+      const chair = new THREE.Mesh(chairGeo, wood)
+      chair.castShadow = true
+      this.scene.add(chair)
+    }
+
+    // 2. 血袋与输液管（右墙冷应急灯池，像是刚被摘下扔在墙脚）
+    const bagBase = new THREE.SphereGeometry(1, 12, 9)
+    bagBase.scale(0.11, 0.15, 0.065)
+    const port = new THREE.CylinderGeometry(0.015, 0.015, 0.06, 8)
+    port.translate(0, -0.155, 0)
+    const bagGeo = mergeGeometries([bagBase, port])
+    if (bagGeo) {
+      // 一只还挂在墙上，一只被扯下来摔在地面
+      const bagHang = propTransform(bagGeo.clone(), 1.19, 1.12, -6.85, 0, 0, 0.12)
+      const bagDrop = propTransform(bagGeo.clone(), 1.0, 0.09, -6.45, 1.45, 0.5, 0.55)
+      const bags = new THREE.Mesh(mergeGeometries([bagHang, bagDrop])!, bloodBag)
+      this.scene.add(bags)
+    }
+    const hook = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.1, 0.04), iron)
+    hook.position.set(1.28, 1.38, -6.85)
+    this.scene.add(hook)
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.07, 0.04),
+      new THREE.MeshStandardMaterial({ color: 0xd9cfae, roughness: 0.9 }),
+    )
+    label.position.set(1.132, 1.11, -6.85)
+    label.rotation.y = -Math.PI / 2
+    this.scene.add(label)
+    const tube = new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
+        new THREE.Vector3(1.19, 0.96, -6.85),
+        new THREE.Vector3(1.12, 0.6, -6.78),
+        new THREE.Vector3(1.02, 0.2, -6.62),
+        new THREE.Vector3(0.86, 0.02, -6.4),
+        new THREE.Vector3(0.62, 0.015, -6.1),
+      ]), 28, 0.011, 6, false),
+      rubber,
+    )
+    this.scene.add(tube)
+    const needle = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.07, 6), iron)
+    needle.rotation.z = Math.PI / 2
+    needle.position.set(0.58, 0.012, -6.08)
+    this.scene.add(needle)
+
+    // 3. 行李箱（左墙暗处，只留轮廓）
+    const caseGeo = mergeGeometries([
+      propBox(0.52, 0.15, 0.34, 0, 0.075, 0),
+      propBox(0.52, 0.04, 0.34, 0, 0.18, -0.04, -0.3, 0, 0),
+    ])
+    if (caseGeo) {
+      propTransform(caseGeo, -0.82, 0, -8.9, 0, 0.35, 0)
+      const suitcase = new THREE.Mesh(caseGeo, leather)
+      this.scene.add(suitcase)
+    }
+    const strapGeo = mergeGeometries([
+      propBox(0.05, 0.16, 0.35, -0.14, 0.085, 0),
+      propBox(0.05, 0.16, 0.35, 0.14, 0.085, 0),
+      propBox(0.14, 0.03, 0.03, 0, 0.21, 0.19),
+    ])
+    if (strapGeo) {
+      propTransform(strapGeo, -0.82, 0, -8.9, 0, 0.35, 0)
+      const straps = new THREE.Mesh(strapGeo, iron)
+      this.scene.add(straps)
+    }
+
+    // 4. 破镜（右墙，吊灯光池边缘）
+    const frameGeo = propBox(0.66, 0.96, 0.05, 0, 0.48, 0)
+    propTransform(frameGeo, 1.255, 0, -10.6, 0, -Math.PI / 2, 0)
+    this.scene.add(new THREE.Mesh(frameGeo, iron))
+    const glassGeo = new THREE.PlaneGeometry(0.56, 0.86)
+    propTransform(glassGeo, 1.224, 0.48, -10.6, 0, -Math.PI / 2, 0)
+    this.scene.add(new THREE.Mesh(glassGeo, mirrorGlass))
+    const shardGeo = mergeGeometries([
+      propTransform(new THREE.PlaneGeometry(0.1, 0.14), 1.02, 0.005, -10.32, -Math.PI / 2, 0, 0.6),
+      propTransform(new THREE.PlaneGeometry(0.07, 0.1), 1.12, 0.005, -10.48, -Math.PI / 2, 0, -0.4),
+      propTransform(new THREE.PlaneGeometry(0.08, 0.11), 0.9, 0.005, -10.58, -Math.PI / 2, 0, 0.9),
+    ])
+    if (shardGeo) this.scene.add(new THREE.Mesh(shardGeo, shardMat))
+
+    // 5. 墙上的旧手印（右墙近壁灯处 + 左墙暗处）
+    const handMat = new THREE.MeshStandardMaterial({
+      map: this.textures.get('corridor-handprints'),
+      transparent: true,
+      roughness: 0.9,
+      depthWrite: false,
+    })
+    const handA = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.8), handMat)
+    handA.position.set(1.295, 1.3, -4.7)
+    handA.rotation.y = -Math.PI / 2
+    const handB = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.6), handMat)
+    handB.position.set(-1.295, 0.95, -8.2)
+    handB.rotation.y = Math.PI / 2
+    this.scene.add(handA, handB)
+
+    // 6. 寻人启事：右半边被撕掉，照片只剩半张脸
+    const poster = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.32, 0.43),
+      new THREE.MeshStandardMaterial({
+        map: this.textures.get('corridor-poster'),
+        transparent: true,
+        roughness: 0.92,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    )
+    poster.position.set(-1.293, 1.42, -4.35)
+    poster.rotation.y = Math.PI / 2 + 0.03
+    this.scene.add(poster)
+  }
+
+  /** 地面：湿亮积水、血渍拖痕、门前暖光池 */
+  private buildFloorDressing(): void {
+    if (this.floorDressed) return
+    this.floorDressed = true
+    // 积水用烘焙贴花：深色水面 + 暖色灯影，靠贴图读"湿"，避免黑椭圆
+    const puddleTex = this.textures.get('corridor-puddle')
+    const puddleMat = new THREE.MeshBasicMaterial({
+      map: puddleTex,
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+    })
+    for (const [x, z, sx, sz, rot] of [
+      [-0.45, -3.2, 1.0, 0.7, 0.4],
+      [0.5, -7.6, 1.3, 0.9, -0.3],
+      [-0.2, -11.2, 0.9, 0.6, 0.2],
+      [0.2, -13.15, 1.5, 0.8, -0.15],
+    ] as const) {
+      const puddle = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), puddleMat)
+      puddle.rotation.set(-Math.PI / 2, 0, rot)
+      puddle.scale.set(sx, sz, 1)
+      puddle.position.set(x, 0.006, z)
+      this.scene.add(puddle)
+    }
+
+    const poolCanvas = document.createElement('canvas')
+    poolCanvas.width = 256
+    poolCanvas.height = 256
+    const poolCtx = poolCanvas.getContext('2d')
+    if (poolCtx) {
+      const grad = poolCtx.createRadialGradient(128, 128, 8, 128, 128, 126)
+      grad.addColorStop(0, 'rgba(255,176,102,0.16)')
+      grad.addColorStop(0.45, 'rgba(255,150,80,0.07)')
+      grad.addColorStop(1, 'rgba(255,140,70,0)')
+      poolCtx.fillStyle = grad
+      poolCtx.fillRect(0, 0, 256, 256)
+    }
+    const poolTex = new THREE.CanvasTexture(poolCanvas)
+    poolTex.colorSpace = THREE.SRGBColorSpace
+    const pool = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.2, 2.8),
+      new THREE.MeshBasicMaterial({
+        map: poolTex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    )
+    pool.rotation.x = -Math.PI / 2
+    pool.position.set(0, 0.004, -13.2)
+    this.scene.add(pool)
+
+    const bloodTex = this.textures.get('corridor-blood')
+    const blood = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 1.0),
+      new THREE.MeshStandardMaterial({
+        map: bloodTex,
+        transparent: true,
+        roughness: 0.5,
+        metalness: 0.1,
+        depthWrite: false,
+      }),
+    )
+    blood.rotation.set(-Math.PI / 2, 0, 0.6)
+    blood.position.set(0.5, 0.005, -12.35)
+    this.scene.add(blood)
+  }
   private updateWalkLines(): void {
     const line = WALK_LINES[this.walkLineIndex]
     if (!line) {
@@ -779,6 +1500,7 @@ export class CorridorScene {
     this.resizeObserver.disconnect()
     this.sound.stopCorridorDrone(0.4)
     for (const texture of this.plateTextures) texture.dispose()
+    if (this.silhouetteTexture) this.silhouetteTexture.dispose()
     this.disposeObject(this.scene)
     this.crtPass.dispose()
     this.composer.dispose()

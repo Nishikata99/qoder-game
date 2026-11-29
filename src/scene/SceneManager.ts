@@ -832,8 +832,8 @@ export class SceneManager {
   private lampDrop = 0
   private lampDropTarget = 0
   private doorSlitMat: THREE.MeshBasicMaterial | null = null
-  private doorSlitOpacity = 0.5
-  private doorSlitTarget = 0.5
+  private doorSlitOpacity = 0.8
+  private doorSlitTarget = 0.8
   private tallyGroup: THREE.Group | null = null
   private sutureGlow: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> | null = null
   private reachHand: THREE.Group | null = null
@@ -1535,7 +1535,7 @@ export class SceneManager {
     this.spot.color.setHex(look.lamp)
     this.resetNarrativeGrade()
     this.lampDropTarget = mood.lampDrop
-    this.doorSlitTarget = index === 2 ? 0 : 0.5
+    this.doorSlitTarget = index === 2 ? 0 : 0.8
     this.setTowelReadable(index >= 1)
     if (this.tallyGroup) this.tallyGroup.visible = index === 2
     // 结局道具不跨章/跨 run 残留
@@ -2300,7 +2300,6 @@ export class SceneManager {
     const total = Math.max(0, Math.min(8, Math.round(live + blank)))
     const liveCount = Math.max(0, Math.min(total, Math.round(live)))
     const down = -BULLET_TRAY.travel
-    const from = tray.lift.position.y
     tray.active = true
     tray.light.intensity = 0
     tray.revealCued = false
@@ -2308,6 +2307,17 @@ export class SceneManager {
       bullet.group.visible = false
       bullet.group.position.y = -0.24
     }
+    tray.lift.position.y = 0
+    // 弹壳升起与滑轨声排在特写真正开镜的那一拍触发：
+    // reload 可能与 2D 过场/血袋特写同拍，先播的话镜头到位时只剩一盘静物
+    this.scheduleBulletTrayCloseup(tray, generation, down, total, liveCount)
+  }
+
+  /** 托盘下沉 → 弹壳逐个升起（首颗升起时报一次滑轨声）→ 升回桌面并打亮 */
+  private playBulletTrayReveal(generation: number, down: number, total: number, liveCount: number): void {
+    const tray = this.bulletTray
+    if (!tray) return
+    const from = tray.lift.position.y
 
     this.tween({
       duration: this.reducedMotion ? 0.1 : 0.18,
@@ -2361,13 +2371,27 @@ export class SceneManager {
         })
       },
     })
+  }
 
-    this.scheduleBulletTrayCloseup(tray, generation, down)
+  /** 弹盘特写停留 = 最后一颗弹壳升起到位的用时 + 0.4s 收尾读盘，不再留静默尾段 */
+  private bulletTrayHoldMs(total: number): number {
+    const lift = this.reducedMotion ? 100 : 180
+    const riseStart = this.reducedMotion ? 0 : 280
+    const stagger = this.reducedMotion ? 0 : 60
+    const rise = this.reducedMotion ? 160 : 420
+    const content = lift + (total > 0 ? riseStart + (total - 1) * stagger + rise : 0)
+    return content + 400
   }
 
   /** 弹盘特写与收盘：血袋特写/覆盖层期间挂起，结束后补播；特写中途被抢占时，等结束再回位收盘 */
-  private scheduleBulletTrayCloseup(tray: BulletTrayView, generation: number, down: number): void {
-    const holdMs = this.reducedMotion ? 850 : 2050
+  private scheduleBulletTrayCloseup(
+    tray: BulletTrayView,
+    generation: number,
+    down: number,
+    total: number,
+    liveCount: number,
+  ): void {
+    const holdMs = this.bulletTrayHoldMs(total)
     const pollMs = this.reducedMotion ? 60 : 120
     const waitFree = (next: () => void): void => {
       if (this.disposed || generation !== tray.generation) return
@@ -2379,6 +2403,7 @@ export class SceneManager {
     }
     waitFree(() => {
       if (this.disposed || generation !== tray.generation) return
+      this.playBulletTrayReveal(generation, down, total, liveCount)
       this.setShot('bulletTray', 0.45)
       window.setTimeout(() => {
         waitFree(() => {
@@ -3253,28 +3278,103 @@ export class SceneManager {
     this.narrativeGroup.add(towel)
     this.towelMesh = towel
 
-    // 玩家身后的门：暗门板 + 一条冷白门缝光；第三章由导演层熄灭
+    // 玩家身后的门：房间 GLB 的内壁实体在 z≈7.56，门与墙必须贴在这面墙上，
+    // 放到更远处会被整面墙完全遮住（回头镜头只剩黑）
+    const WALL_FRONT_Z = 7.47
     const doorGeo = new THREE.BoxGeometry(1.15, 2.3, 0.08)
     this.disposableGeometries.add(doorGeo)
-    const doorMat = makeStandardMaterial(0x120d0a, 0.4, 0.9)
+    const doorMat = makeStandardMaterial(0x2a1d14, 0.15, 0.85)
+    // 极低自发光兜底：重暗角/重颗粒的入场调色下也保证门板不是纯黑
+    doorMat.emissive.setHex(0x080706)
     this.disposableMaterials.add(doorMat)
     const door = new THREE.Mesh(doorGeo, doorMat)
-    door.position.set(0, 1.15, 9.92)
+    door.position.set(0, 1.15, 7.49)
     this.narrativeGroup.add(door)
-    const slitGeo = new THREE.PlaneGeometry(0.035, 2.1)
+    const slitGeo = new THREE.PlaneGeometry(0.05, 2.1)
     this.disposableGeometries.add(slitGeo)
     const slitMat = new THREE.MeshBasicMaterial({
       color: 0xbfd8e8,
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.8,
       toneMapped: false,
     })
     this.disposableMaterials.add(slitMat)
     this.doorSlitMat = slitMat
     const slit = new THREE.Mesh(slitGeo, slitMat)
-    slit.position.set(0.5, 1.15, 9.87)
+    slit.position.set(0.53, 1.15, WALL_FRONT_Z - 0.04)
     slit.rotation.y = Math.PI
     this.narrativeGroup.add(slit)
+
+    // 身后墙面：门洞四周的暗墙板，让回头时门嵌在墙里而不是浮在黑暗中
+    const backWallMat = makeStandardMaterial(0x241b15, 0.05, 0.9)
+    backWallMat.emissive.setHex(0x0a0d10)
+    this.disposableMaterials.add(backWallMat)
+    const wallFill = (w: number, h: number, x: number, y: number): void => {
+      const geo = new THREE.BoxGeometry(w, h, 0.1)
+      this.disposableGeometries.add(geo)
+      const seg = new THREE.Mesh(geo, backWallMat)
+      seg.position.set(x, y, WALL_FRONT_Z + 0.05)
+      this.narrativeGroup.add(seg)
+    }
+    wallFill(1.535, 3.4, -1.4325, 1.7)
+    wallFill(1.535, 3.4, 1.4325, 1.7)
+    wallFill(1.33, 0.98, 0, 2.91)
+
+    // 门框：两侧立柱 + 横梁，略亮于墙以读出结构
+    const frameMat = makeStandardMaterial(0x382a1c, 0.1, 0.8)
+    frameMat.emissive.setHex(0x0b0906)
+    this.disposableMaterials.add(frameMat)
+    const postGeo = new THREE.BoxGeometry(0.09, 2.42, 0.14)
+    this.disposableGeometries.add(postGeo)
+    for (const px of [-0.62, 0.62]) {
+      const post = new THREE.Mesh(postGeo, frameMat)
+      post.position.set(px, 1.21, WALL_FRONT_Z - 0.01)
+      this.narrativeGroup.add(post)
+    }
+    const lintelGeo = new THREE.BoxGeometry(1.33, 0.12, 0.14)
+    this.disposableGeometries.add(lintelGeo)
+    const lintel = new THREE.Mesh(lintelGeo, frameMat)
+    lintel.position.set(0, 2.36, WALL_FRONT_Z - 0.01)
+    this.narrativeGroup.add(lintel)
+
+    // 门锁：门内侧的老式挂锁（底板 + 锁鼻 + 锁体 + 锁梁），回头停留时可见
+    const haspMat = makeStandardMaterial(0x3a332c, 0.55, 0.55)
+    this.disposableMaterials.add(haspMat)
+    const plateGeo = new THREE.BoxGeometry(0.26, 0.34, 0.02)
+    this.disposableGeometries.add(plateGeo)
+    const plate = new THREE.Mesh(plateGeo, haspMat)
+    plate.position.set(-0.36, 1.04, 7.443)
+    this.narrativeGroup.add(plate)
+    const haspGeo = new THREE.BoxGeometry(0.2, 0.06, 0.04)
+    this.disposableGeometries.add(haspGeo)
+    const hasp = new THREE.Mesh(haspGeo, haspMat)
+    hasp.position.set(-0.36, 1.19, 7.437)
+    this.narrativeGroup.add(hasp)
+    const lockMat = makeStandardMaterial(0x7a5c26, 0.65, 0.45)
+    this.disposableMaterials.add(lockMat)
+    const lockBodyGeo = new THREE.BoxGeometry(0.18, 0.24, 0.07)
+    this.disposableGeometries.add(lockBodyGeo)
+    const lockBody = new THREE.Mesh(lockBodyGeo, lockMat)
+    lockBody.position.set(-0.36, 1.0, 7.42)
+    this.narrativeGroup.add(lockBody)
+    const shackleMat = makeStandardMaterial(0x5a4d38, 0.7, 0.4)
+    this.disposableMaterials.add(shackleMat)
+    const shackleGeo = new THREE.TorusGeometry(0.07, 0.014, 6, 12, Math.PI)
+    this.disposableGeometries.add(shackleGeo)
+    const shackle = new THREE.Mesh(shackleGeo, shackleMat)
+    shackle.position.set(-0.36, 1.12, 7.412)
+    this.narrativeGroup.add(shackle)
+
+    // 合页门带：右侧两道横条，把门板读成「实心木门」而不是一块黑板
+    const hingeMat = makeStandardMaterial(0x1e1812, 0.5, 0.6)
+    this.disposableMaterials.add(hingeMat)
+    const hingeGeo = new THREE.BoxGeometry(0.28, 0.055, 0.02)
+    this.disposableGeometries.add(hingeGeo)
+    for (const hy of [0.6, 1.7]) {
+      const hinge = new THREE.Mesh(hingeGeo, hingeMat)
+      hinge.position.set(0.3, hy, 7.443)
+      this.narrativeGroup.add(hinge)
+    }
 
     // 玩家双手由 player_hand.glb 到达后放到桌沿，不再用方块椅扶手冒充前景
 
@@ -4529,6 +4629,12 @@ export class SceneManager {
     const sideCold = new THREE.PointLight(0x345f8c, 5, 10, 2)
     sideCold.position.set(-5.4, 2.4, 3.0)
     this.scene.add(sideCold)
+
+    // ===== 身后门缝冷光：回头镜头里点亮门板与挂锁，暗示门外还有走廊 =====
+    // 唯一照亮 z>5 区域的光。必须放高放远：贴近门板会把高光烧成一颗悬浮光球
+    const doorSpill = new THREE.PointLight(0xbfd8e8, 40, 10, 2)
+    doorSpill.position.set(0, 2.5, 5.4)
+    this.scene.add(doorSpill)
 
     // ===== 深渊雾效：远端管道与铁皮墙渐隐 =====
     // 密度 0.042：Boss 处（5.6m）压掉约 6%，远端墙（11m）压掉约 20%，空间有了纵深

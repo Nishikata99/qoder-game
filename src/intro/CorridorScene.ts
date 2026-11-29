@@ -22,6 +22,12 @@ const SILHOUETTE_AT = 9.0
 const SILHOUETTE_UNTIL = 9.26
 const SILHOUETTE_SEEN_KEY = 'blood-ante.corridorSilhouetteSeen'
 
+/** 门牌掉落：钉子松脱 → 自由落体 → 轻弹，落地后才启动开门 */
+const PLATE_TIP_SECONDS = 0.16
+const PLATE_FALL_SECONDS = 0.46
+const PLATE_BOUNCE_SECONDS = 0.09
+const PLATE_LAND_Y = 0.014
+
 function silhouetteAlreadySeen(): boolean {
   try {
     return sessionStorage.getItem(SILHOUETTE_SEEN_KEY) === '1'
@@ -82,7 +88,7 @@ const CorridorCrtShader = {
   `,
 }
 
-type Phase = 'loading' | 'ready' | 'walk' | 'choose' | 'glitch' | 'black' | 'done'
+type Phase = 'loading' | 'ready' | 'walk' | 'choose' | 'plate' | 'glitch' | 'black' | 'done'
 
 interface CorridorCallbacks {
   readonly onReady: () => void
@@ -203,8 +209,14 @@ export class CorridorScene {
   private readonly resumeLevel: number | null
   private readonly raycaster = new THREE.Raycaster()
   private readonly pointer = new THREE.Vector2()
-  private doorPlateL: THREE.Mesh | null = null
-  private doorPlateR: THREE.Mesh | null = null
+  private doorPlateL: THREE.Group | null = null
+  private doorPlateR: THREE.Group | null = null
+  private doorPlateFaceL: THREE.Mesh | null = null
+  private doorPlateFaceR: THREE.Mesh | null = null
+  private plateFall: { side: 'L' | 'R'; startY: number; baseRotZ: number; landed: boolean } | null = null
+  private plateShakeUntil = 0
+  private plateDropped: 'L' | 'R' | null = null
+  private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   private hoverDoor: 'L' | 'R' | null = null
   private startRequested = false
   private readonly plateTextures: THREE.Texture[] = []
@@ -354,21 +366,34 @@ export class CorridorScene {
     if (side === 'R' && this.resumeLevel === null) return
     this.setHover(null)
     this.callbacks.onDoorChosen()
+    const plate = side === 'L' ? this.doorPlateL : this.doorPlateR
+    if (!plate) {
+      this.beginDoorOpen(side)
+      return
+    }
+    // 牌子先松脱掉落，落地后才轮到门
+    this.plateFall = { side, startY: plate.position.y, baseRotZ: plate.rotation.z, landed: false }
+    this.plateShakeUntil = 0
+    this.phase = 'plate'
+    this.phaseTime = 0
+  }
+
+  /** 牌落地后的原开门序列：门扇转开 1.1s + CRT 故障 */
+  private beginDoorOpen(side: 'L' | 'R'): void {
     if (side === 'R') {
-      // 右门复用左门的开门演出：门扇转开 1.1s + CRT 故障，黑场交给 App 层的模糊睁眼
       this.resumeAfterOpen = true
+      this.openFrom = this.doorPivotR?.rotation.y ?? 0
+      this.phase = 'glitch'
+      this.phaseTime = 0
       this.sound.playIntroDoor()
       this.sound.playTinnitus()
       this.sound.setCorridorDroneLevel(3.2, 0.6)
-      this.phase = 'glitch'
-      this.phaseTime = 0
-      this.openFrom = this.doorPivotR?.rotation.y ?? 0
       return
     }
     this.callbacks.onNewRun()
+    this.openFrom = this.doorPivotL?.rotation.y ?? 0
     this.phase = 'glitch'
     this.phaseTime = 0
-    this.openFrom = this.doorPivotL?.rotation.y ?? 0
     this.sound.playIntroDoor()
     this.sound.playTinnitus()
     this.sound.setCorridorDroneLevel(3.2, 0.6)
@@ -416,8 +441,8 @@ export class CorridorScene {
       const material = mesh?.material
       if (material instanceof THREE.MeshBasicMaterial) material.color.setHex(active ? 0xffdfae : base)
     }
-    apply(this.doorPlateL, this.hoverDoor === 'L', 0xc9bda0)
-    apply(this.doorPlateR, this.hoverDoor === 'R' && this.resumeLevel !== null, 0xc9bda0)
+    apply(this.doorPlateFaceL, this.hoverDoor === 'L', 0xc9bda0)
+    apply(this.doorPlateFaceR, this.hoverDoor === 'R' && this.resumeLevel !== null, 0xc9bda0)
   }
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
@@ -447,12 +472,34 @@ export class CorridorScene {
 
   /** 门楣铜牌：左门写新局入口，右门按存档有无写「继续」或封条 */
   private buildDoorPlates(): void {
-    this.doorPlateL = this.makeDoorPlate('左门', '血色底注', -0.85, 76)
-    if (this.resumeLevel !== null) {
-      this.doorPlateR = this.makeDoorPlate('右门', `继续第 ${this.resumeLevel} 层`, 0.85, 56, 0.64)
-    } else {
-      this.doorPlateR = this.makeSealedPlate(0.85)
+    const left = this.makeDoorPlate('左门', '血色底注', -0.85, 76)
+    if (left) {
+      this.doorPlateL = left.group
+      this.doorPlateFaceL = left.face
+      this.addPlateNail('L', left.group.position.x)
     }
+    const right = this.resumeLevel !== null
+      ? this.makeDoorPlate('右门', `继续第 ${this.resumeLevel} 层`, 0.85, 56, 0.64)
+      : this.makeSealedPlate(0.85)
+    if (right) {
+      this.doorPlateR = right.group
+      this.doorPlateFaceR = right.face
+      this.addPlateNail('R', right.group.position.x)
+    }
+  }
+
+  /** 钉子留在门扇上：牌掉之后它会随门转开 */
+  private addPlateNail(side: 'L' | 'R', worldX: number): void {
+    const pivot = side === 'L' ? this.doorPivotL : this.doorPivotR
+    if (!pivot) return
+    const nail = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.011, 0.011, 0.022, 8),
+      new THREE.MeshStandardMaterial({ map: this.textures.get('corridor-rust'), roughness: 0.5, metalness: 0.6 }),
+    )
+    nail.rotation.x = Math.PI / 2
+    pivot.updateWorldMatrix(true, false)
+    nail.position.copy(pivot.worldToLocal(new THREE.Vector3(worldX, 2.128, -13.845)))
+    pivot.add(nail)
   }
 
   private makeDoorPlate(
@@ -461,7 +508,7 @@ export class CorridorScene {
     x: number,
     mainSize = 92,
     width = 0.54,
-  ): THREE.Mesh | null {
+  ): { group: THREE.Group; face: THREE.Mesh } | null {
     const canvas = document.createElement('canvas')
     canvas.width = 512
     canvas.height = 232
@@ -485,15 +532,16 @@ export class CorridorScene {
     ctx.fillStyle = '#ecd9ae'
     ctx.font = `600 ${mainSize}px "SimSun", "Songti SC", serif`
     ctx.fillText(name, canvas.width / 2, 178)
-    const mesh = this.makePlateMesh(canvas, width, 0.245)
-    if (!mesh) return null
-    mesh.position.set(x, 2.02, -13.86)
-    this.scene.add(mesh)
-    return mesh
+    const created = this.makePlateMesh(canvas, width, 0.245, 0.055)
+    if (!created) return null
+    // 组原点在偏心钉上，牌面从钉下悬垂，摆动才是绕钉子转
+    created.group.position.set(x + 0.055, 2.128, -13.86)
+    this.scene.add(created.group)
+    return created
   }
 
   /** 封死门牌：旧门牌被涂掉，压上红漆「封」 */
-  private makeSealedPlate(x: number): THREE.Mesh | null {
+  private makeSealedPlate(x: number): { group: THREE.Group; face: THREE.Mesh } | null {
     const canvas = document.createElement('canvas')
     canvas.width = 512
     canvas.height = 232
@@ -523,11 +571,11 @@ export class CorridorScene {
     ctx.fillStyle = '#93372a'
     ctx.font = '700 128px "SimSun", "Songti SC", serif'
     ctx.fillText('封', canvas.width / 2, 194)
-    const mesh = this.makePlateMesh(canvas, 0.54, 0.245)
-    if (!mesh) return null
-    mesh.position.set(x, 2.02, -13.86)
-    this.scene.add(mesh)
-    return mesh
+    const created = this.makePlateMesh(canvas, 0.54, 0.245, 0.05)
+    if (!created) return null
+    created.group.position.set(x + 0.05, 2.128, -13.86)
+    this.scene.add(created.group)
+    return created
   }
 
   /** 无存档：右门钉板 + X 封条 + 铁链挂锁；有存档时直接跳过 */
@@ -761,6 +809,68 @@ export class CorridorScene {
     this.scene.add(mesh)
   }
 
+  /** 单钉悬挂的慢摆：左右相位错开，悬停时摆幅略大；掉落中的那块交给 updatePlateDrop */
+  private updatePlateSway(): void {
+    const t = this.elapsed
+    const falling = this.plateFall?.side ?? null
+    const sway = (plate: THREE.Group | null, side: 'L' | 'R', baseTilt: number, phase: number): void => {
+      if (!plate || falling === side || this.plateDropped === side) return
+      if (this.reducedMotion) {
+        plate.rotation.z = baseTilt
+        plate.rotation.x = 0
+        return
+      }
+      const hovered = this.hoverDoor === side && (side === 'L' || this.resumeLevel !== null)
+      const amp = hovered ? 0.05 : 0.032
+      plate.rotation.z = baseTilt + Math.sin(t * 0.85 + phase) * amp + Math.sin(t * 2.7 + phase) * 0.004
+      plate.rotation.x = Math.sin(t * 0.6 + phase * 1.7) * 0.007
+    }
+    sway(this.doorPlateL, 'L', 0.055, 0.3)
+    sway(this.doorPlateR, 'R', 0.085, 1.9)
+  }
+
+  /** 牌子的掉落：向外松脱 → 重力下坠并翻面 → 轻弹一次 → 启动开门 */
+  private updatePlateDrop(): void {
+    const fall = this.plateFall
+    if (!fall) return
+    const plate = fall.side === 'L' ? this.doorPlateL : this.doorPlateR
+    if (!plate) return
+    const t = this.phaseTime
+    const tip = this.reducedMotion ? 0.05 : PLATE_TIP_SECONDS
+    const air = this.reducedMotion ? 0.22 : PLATE_FALL_SECONDS
+    const bounce = this.reducedMotion ? 0 : PLATE_BOUNCE_SECONDS
+    if (t < tip) {
+      const p = t / tip
+      plate.rotation.x = -0.28 * p
+      plate.rotation.z = fall.baseRotZ + 0.02 * p
+      return
+    }
+    if (t < tip + air) {
+      const p = (t - tip) / air
+      plate.position.y = fall.startY + (PLATE_LAND_Y - fall.startY) * p * p
+      plate.rotation.x = -0.28 - (Math.PI / 2 - 0.28) * p
+      plate.rotation.z = fall.baseRotZ + 0.02 + 0.12 * p
+      return
+    }
+    if (!fall.landed) {
+      fall.landed = true
+      this.plateShakeUntil = t + 0.14
+    }
+    if (t < tip + air + bounce) {
+      const p = (t - tip - air) / bounce
+      const k = Math.sin(Math.min(1, p) * Math.PI)
+      plate.position.y = PLATE_LAND_Y + k * 0.045
+      plate.rotation.x = -Math.PI / 2 + k * 0.05
+      return
+    }
+    plate.position.y = PLATE_LAND_Y
+    plate.rotation.x = -Math.PI / 2 + 0.02
+    const side = fall.side
+    this.plateDropped = side
+    this.plateFall = null
+    this.beginDoorOpen(side)
+  }
+
   /** ready 阶段的坏灯频闪：每 2.4s 一个窗口，多数窗口抽一次 3 连短灭 */
   private readyFlicker(): number {
     const hash = (n: number): number => {
@@ -780,18 +890,32 @@ export class CorridorScene {
     return 0.82 + hash(index + Math.floor(t * 40)) * 0.18
   }
 
-  private makePlateMesh(canvas: HTMLCanvasElement, width: number, height: number): THREE.Mesh | null {
+  private makePlateMesh(
+    canvas: HTMLCanvasElement,
+    width: number,
+    height: number,
+    nailBias = 0.05,
+  ): { group: THREE.Group; face: THREE.Mesh } | null {
     const texture = new THREE.CanvasTexture(canvas)
     texture.colorSpace = THREE.SRGBColorSpace
     texture.anisotropy = 4
     this.plateTextures.push(texture)
-    const material = new THREE.MeshBasicMaterial({
+    const faceMaterial = new THREE.MeshBasicMaterial({
       map: texture,
       transparent: true,
       toneMapped: false,
       depthWrite: false,
     })
-    return new THREE.Mesh(new THREE.PlaneGeometry(width, height), material)
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(width, height), faceMaterial)
+    face.position.set(-nailBias, -height / 2 - 0.004, 0.017)
+    const back = new THREE.Mesh(
+      new THREE.BoxGeometry(width, height, 0.018),
+      new THREE.MeshStandardMaterial({ color: 0x1d1510, roughness: 0.75, metalness: 0.35 }),
+    )
+    back.position.set(-nailBias, -height / 2 - 0.004, 0.008)
+    const group = new THREE.Group()
+    group.add(back, face)
+    return { group, face }
   }
 
   private readonly tick = (ts: number): void => {
@@ -876,6 +1000,18 @@ export class CorridorScene {
       this.gazeX += (0 - this.gazeX) * k
       this.gazeY += (1.5 - this.gazeY) * k
       this.camera.lookAt(this.gazeX, this.gazeY, -14)
+    } else if (this.phase === 'plate') {
+      this.camera.position.y = 1.6 + breathe
+      const k = Math.min(1, dt * 1.6)
+      this.gazeX += (0 - this.gazeX) * k
+      this.gazeY += (1.5 - this.gazeY) * k
+      this.camera.lookAt(this.gazeX, this.gazeY, -14)
+      // 落地瞬间的细碎震屏
+      if (this.phaseTime < this.plateShakeUntil) {
+        const decay = (this.plateShakeUntil - this.phaseTime) / 0.14
+        this.camera.position.y += (Math.random() - 0.5) * 0.014 * decay
+      }
+      this.updatePlateDrop()
     } else if (this.phase === 'glitch') {
       const t = Math.min(1, this.phaseTime / GLITCH_SECONDS)
       this.crtPass.uniforms.glitch!.value = t
@@ -908,6 +1044,7 @@ export class CorridorScene {
     }
 
     if (this.silhouette && this.phase !== 'walk') this.silhouette.visible = false
+    this.updatePlateSway()
     this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker * lampDip
     if (this.bulbMat) this.bulbMat.emissiveIntensity = 4 * (0.12 + 0.88 * flicker)
     if (this.dust) {

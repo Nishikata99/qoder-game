@@ -40,6 +40,8 @@ export class SoundEngine {
   private supplySlideUrl: string | null = null
   private plateDropBuffer: AudioBuffer | null = null
   private plateDropUrl: string | null = null
+  private rushScareBuffer: AudioBuffer | null = null
+  private rushScareUrl: string | null = null
   private volume: number
 
   constructor(options: SoundEngineOptions = {}) {
@@ -660,6 +662,43 @@ export class SoundEngine {
     }
   }
 
+  async preloadRushScare(url: string): Promise<boolean> {
+    if (this.rushScareBuffer && this.rushScareUrl === url) return true
+    const ctx = this.ensureContext()
+    try {
+      const response = await fetch(url)
+      if (!response.ok) return false
+      this.rushScareBuffer = await ctx.decodeAudioData(await response.arrayBuffer())
+      this.rushScareUrl = url
+      return true
+    } catch {
+      this.rushScareBuffer = null
+      this.rushScareUrl = null
+      return false
+    }
+  }
+
+  /**
+   * 左门冲脸：ref-03 尖叫（3.02s，峰值在 0.09s）。
+   * 场景侧提前 0.09s 调用，让炸点撞上 0.11s 突进起手；整段原样播完，
+   * 尾巴自然拖进游戏开场，末尾 80ms 淡出防硬切。
+   */
+  playRushScare(): boolean {
+    const ctx = this.ensureContext()
+    if (!this.rushScareBuffer) return false
+    const t = ctx.currentTime + 0.01
+    const source = ctx.createBufferSource()
+    source.buffer = this.rushScareBuffer
+    const end = this.rushScareBuffer.duration
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.95, t)
+    gain.gain.setValueAtTime(0.95, t + end - 0.08)
+    gain.gain.linearRampToValueAtTime(0.0001, t + end)
+    source.connect(gain).connect(this.inputNode)
+    source.start(t)
+    return true
+  }
+
   /**
    * 开头推门：与左门 1.1 秒开门动画对齐。
    * 录音 0.131s 前是静音、0.802s 后是静音，所以从 0.131s 起播；
@@ -714,6 +753,8 @@ export class SoundEngine {
     this.supplySlideUrl = null
     this.plateDropBuffer = null
     this.plateDropUrl = null
+    this.rushScareBuffer = null
+    this.rushScareUrl = null
     const ctx = this.ctx
     this.ctx = null
     this.input = null

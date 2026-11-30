@@ -17,12 +17,43 @@ const WALK_SECONDS = 11
 const WALK_END_Z = -10.4
 const OPEN_SECONDS = 1.1
 const GLITCH_SECONDS = 1.2
-const BLACK_SECONDS = 1.0
+/** 黑场：0.5s 压到全黑（reduced-motion 用整段慢压），然后停住等交棒 */
+const BLACK_FADE_SECONDS = 0.5
+const BLACK_SECONDS = 2.2
 
 /** 尽头一次性剪影：第一次行走、第三句独白窗口内闪现，之后本会话不再出现 */
 const SILHOUETTE_AT = 9.0
 const SILHOUETTE_UNTIL = 9.26
 const SILHOUETTE_SEEN_KEY = 'blood-ante.corridorSilhouetteSeen'
+
+/** 剪影与主角等高 1.70m；画布人物占高 956/1024，据此反推卡面尺寸与贴地中心 */
+const SILHOUETTE_HEIGHT = 1.7
+const SILHOUETTE_PLANE_H = SILHOUETTE_HEIGHT * (1024 / 956)
+const SILHOUETTE_PLANE_W = SILHOUETTE_PLANE_H / 2
+const SILHOUETTE_CENTER_Y = SILHOUETTE_PLANE_H * (1002 / 1024 - 0.5)
+
+/** 左门冲脸：门扇转满后停一拍，先露一小步，再 0.11s 正对镜头高速突进，最后 40% 交给黑场 */
+const RUSH_HOLD_SECONDS = 0.12
+const RUSH_REVEAL_AT = OPEN_SECONDS + RUSH_HOLD_SECONDS
+const RUSH_REVEAL_SECONDS = 0.34
+const RUSH_DASH_SECONDS = 0.11
+/** 左门整段：开门 + 停一拍 + 露出 + 冲刺 + 收尾，比右门的 CRT 故障段长 */
+const RUSH_GLITCH_SECONDS = RUSH_REVEAL_AT + RUSH_REVEAL_SECONDS + RUSH_DASH_SECONDS + 0.08
+
+/** 冲脸尖叫：素材峰值在 0.09s，提前起播让炸点落在 0.11s 突进起手 */
+const RUSH_SCARE_LEAD = 0.09
+const RUSH_SCARE_AT = RUSH_REVEAL_AT + RUSH_REVEAL_SECONDS - RUSH_SCARE_LEAD
+/** 尖叫 3.02s 收完（起播后 5.20s）再睁眼：左门黑场多停一拍 */
+const RUSH_BLACK_EXTRA = 0.7
+/** 冲刺时 2.5° 侧倾，仍正对镜头 */
+const RUSH_TILT = 0.044
+/** 糊脸瞬间的震屏时长 */
+const RUSH_SHAKE_SECONDS = 0.22
+/** 门中心到镜头脚下这条线上推进：选门后镜头已转向门，所以始终正对画面中心 */
+const RUSH_DOOR_X = -0.85
+const RUSH_DOOR_Z = -13.96
+const RUSH_REVEAL_S = 0.12
+const RUSH_END_S = 0.74
 
 /** 门牌掉落：钉子松脱 → 自由落体 → 轻弹，落地后才启动开门 */
 const PLATE_TIP_SECONDS = 0.16
@@ -234,6 +265,13 @@ export class CorridorScene {
   private silhouetteTexture: THREE.Texture | null = null
   private silhouetteEnabled = false
   private silhouetteMarked = false
+  private silhouetteRush: THREE.Mesh | null = null
+  private rushMaterial: THREE.MeshBasicMaterial | null = null
+  private rushShakeUntil = 0
+  private rushShaken = false
+  private rushScarePlayed = false
+  /** 选门后视线转向所选门中心 */
+  private doorFocusX = 0
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -377,6 +415,8 @@ export class CorridorScene {
     if (side === 'R' && this.resumeLevel === null) return
     this.setHover(null)
     this.callbacks.onDoorChosen()
+    // 选门后视线转向所选门，门里出来的人才是正对镜头
+    this.doorFocusX = side === 'L' ? RUSH_DOOR_X : 0.85
     const plate = side === 'L' ? this.doorPlateL : this.doorPlateR
     if (!plate) {
       this.beginDoorOpen(side)
@@ -811,14 +851,25 @@ export class CorridorScene {
       toneMapped: false,
       fog: false,
     })
-    // 画布人物高 956/1024，1.64m 卡面对应约 1.53m 身高，脚底贴地
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.82, 1.64), material)
+    // 画布人物高 956/1024，卡面按 1.70m 反推，脚底（1002/1024）贴地
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(SILHOUETTE_PLANE_W, SILHOUETTE_PLANE_H), material)
     // 画在体积光锥之后，否则加色光锥会把她提亮成灰影
     mesh.renderOrder = 1
-    mesh.position.set(0, 0.7847, -13.6)
+    mesh.position.set(0, SILHOUETTE_CENTER_Y, -13.6)
     mesh.visible = false
     this.silhouette = mesh
     this.scene.add(mesh)
+
+    // 冲脸共用同一张贴图；单独克隆一份材质，出场时淡入，避免凭空出现
+    const rushMaterial = material.clone()
+    rushMaterial.opacity = 0
+    this.rushMaterial = rushMaterial
+    const rush = new THREE.Mesh(new THREE.PlaneGeometry(SILHOUETTE_PLANE_W, SILHOUETTE_PLANE_H), rushMaterial)
+    rush.renderOrder = 1
+    rush.position.set(-0.7, SILHOUETTE_CENTER_Y, -13.58)
+    rush.visible = false
+    this.silhouetteRush = rush
+    this.scene.add(rush)
   }
 
   /** 单钉悬挂的慢摆：左右相位错开，悬停时摆幅略大；掉落中的那块交给 updatePlateDrop */
@@ -1016,7 +1067,7 @@ export class CorridorScene {
     } else if (this.phase === 'plate') {
       this.camera.position.y = 1.6 + breathe
       const k = Math.min(1, dt * 1.6)
-      this.gazeX += (0 - this.gazeX) * k
+      this.gazeX += (this.doorFocusX - this.gazeX) * k
       this.gazeY += (1.5 - this.gazeY) * k
       this.camera.lookAt(this.gazeX, this.gazeY, -14)
       // 落地瞬间的细碎震屏
@@ -1026,8 +1077,14 @@ export class CorridorScene {
       }
       this.updatePlateDrop()
     } else if (this.phase === 'glitch') {
-      const t = Math.min(1, this.phaseTime / GLITCH_SECONDS)
-      this.crtPass.uniforms.glitch!.value = t
+      const glitchDuration = this.resumeAfterOpen ? GLITCH_SECONDS : RUSH_GLITCH_SECONDS
+      const t = Math.min(1, this.phaseTime / glitchDuration)
+      // 左门冲脸这段先不开 CRT：开门到黑场之间保持干净画面
+      this.crtPass.uniforms.glitch!.value = this.resumeAfterOpen ? t : 0
+      // 视线持续转向所选门；右门从 choose 直接进 glitch，也在这里完成转向
+      const lookK = Math.min(1, dt * 1.6)
+      this.gazeX += (this.doorFocusX - this.gazeX) * lookK
+      this.gazeY += (1.5 - this.gazeY) * lookK
       this.camera.position.y = 1.6 + breathe + (Math.random() - 0.5) * 0.05 * t
       this.camera.lookAt(this.gazeX, this.gazeY, -14)
       this.camera.rotateZ((Math.random() - 0.5) * 0.06 * t)
@@ -1036,6 +1093,21 @@ export class CorridorScene {
         const open = Math.min(1, this.phaseTime / OPEN_SECONDS)
         const sign = this.resumeAfterOpen ? -1 : 1
         door.rotation.y = this.openFrom + easeInOutCubic(open) * 1.85 * sign
+      }
+      if (!this.resumeAfterOpen && !this.reducedMotion) {
+        if (!this.rushScarePlayed && this.phaseTime >= RUSH_SCARE_AT) {
+          this.rushScarePlayed = this.sound.playRushScare()
+        }
+        this.updateSilhouetteRush(this.phaseTime)
+        // 糊脸瞬间的撞击震屏，单独衰减，比开门抖动更硬
+        if (this.phaseTime < this.rushShakeUntil) {
+          const decay = (this.rushShakeUntil - this.phaseTime) / RUSH_SHAKE_SECONDS
+          this.camera.position.x += (Math.random() - 0.5) * 0.05 * decay
+          this.camera.position.y += (Math.random() - 0.5) * 0.06 * decay
+          this.camera.rotateZ((Math.random() - 0.5) * 0.03 * decay)
+        }
+      } else {
+        this.hideRush()
       }
       if (t >= 1) {
         if (this.resumeAfterOpen) {
@@ -1048,15 +1120,21 @@ export class CorridorScene {
         this.phaseTime = 0
       }
     } else if (this.phase === 'black') {
-      const t = Math.min(1, this.phaseTime / BLACK_SECONDS)
-      this.crtPass.uniforms.blackout!.value = t
-      if (t >= 1) {
+      // 先压到全黑，再停住几秒，让这一下沉下去后交棒游戏开场
+      // 左门要等 3.02s 尖叫收尾；减弱动效没有冲脸，按原时长
+      const holdSeconds = this.reducedMotion ? BLACK_SECONDS : BLACK_SECONDS + RUSH_BLACK_EXTRA
+      const fadeSeconds = this.reducedMotion ? BLACK_SECONDS : BLACK_FADE_SECONDS
+      const t = Math.min(1, this.phaseTime / fadeSeconds)
+      // 冲脸已把画面糊黑时不要回退，否则会闪回一帧场景
+      this.crtPass.uniforms.blackout!.value = Math.max(this.crtPass.uniforms.blackout!.value, t)
+      if (this.phaseTime >= holdSeconds) {
         this.phase = 'done'
         this.callbacks.onComplete()
       }
     }
 
     if (this.silhouette && this.phase !== 'walk') this.silhouette.visible = false
+    if (this.phase !== 'glitch') this.hideRush()
     this.updatePlateSway()
     this.lamp.intensity = 20 * (0.9 + Math.random() * 0.1) * (1 - glitch * 0.4) * flicker * lampDip
     if (this.bulbMat) this.bulbMat.emissiveIntensity = 4 * (0.12 + 0.88 * flicker)
@@ -1460,6 +1538,58 @@ export class CorridorScene {
     blood.position.set(0.5, 0.005, -12.35)
     this.scene.add(blood)
   }
+  /** 左门冲脸：先在门口露一小步，再沿视线正对镜头 0.11s 突进，最后 40% 由黑场接管 */
+  private updateSilhouetteRush(t: number): void {
+    const rush = this.silhouetteRush
+    const material = this.rushMaterial
+    if (!rush || !material) return
+    if (t < RUSH_REVEAL_AT) {
+      this.hideRush()
+      return
+    }
+    const dashAt = RUSH_REVEAL_AT + RUSH_REVEAL_SECONDS
+    rush.visible = true
+    rush.scale.set(1, 1, 1)
+    // s：门中心 → 镜头脚下这条线的推进比例，镜头已看向门，所以她始终在画面正中
+    const place = (s: number): void => {
+      rush.position.set(
+        RUSH_DOOR_X + (0 - RUSH_DOOR_X) * s,
+        SILHOUETTE_CENTER_Y,
+        RUSH_DOOR_Z + (WALK_END_Z - RUSH_DOOR_Z) * s,
+      )
+    }
+    if (t < dashAt) {
+      // 露脸：从门里迈出小半步，淡入 0.08s
+      const r = THREE.MathUtils.clamp((t - RUSH_REVEAL_AT) / RUSH_REVEAL_SECONDS, 0, 1)
+      const e = r * r * (3 - 2 * r)
+      material.opacity = Math.min(1, r / 0.25)
+      place(RUSH_REVEAL_S * e)
+      rush.rotation.z = 0
+      return
+    }
+    material.opacity = 1
+    const u = THREE.MathUtils.clamp((t - dashAt) / RUSH_DASH_SECONDS, 0, 1)
+    const p = u * u
+    place(RUSH_REVEAL_S + (RUSH_END_S - RUSH_REVEAL_S) * p)
+    rush.rotation.z = -RUSH_TILT * Math.min(1, u * 3)
+    // 逼近时就开始震，糊脸瞬间最狠；等全黑再震就看不见了
+    if (u > 0.5 && !this.rushShaken) {
+      this.rushShaken = true
+      this.rushShakeUntil = this.phaseTime + RUSH_SHAKE_SECONDS
+    }
+    if (u > 0.6) {
+      const cover = (u - 0.6) / 0.4
+      this.crtPass.uniforms.blackout!.value = Math.max(this.crtPass.uniforms.blackout!.value, cover)
+    }
+  }
+
+  private hideRush(): void {
+    if (this.silhouetteRush) this.silhouetteRush.visible = false
+    if (this.rushMaterial) this.rushMaterial.opacity = 0
+    this.rushShaken = false
+    this.rushScarePlayed = false
+  }
+
   private updateWalkLines(): void {
     const line = WALK_LINES[this.walkLineIndex]
     if (!line) {

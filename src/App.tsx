@@ -847,6 +847,7 @@ export default function App() {
     void sound.preloadCardDeal(`${import.meta.env.BASE_URL}${sfxFiles.cardDeal}`)
     void sound.preloadSupplySlide(`${import.meta.env.BASE_URL}${sfxFiles.supplyTraySlide}`)
     void sound.preloadPlateDrop(`${import.meta.env.BASE_URL}${sfxFiles.plateDrop}`)
+    void sound.preloadRushScare(`${import.meta.env.BASE_URL}${sfxFiles.rushScare}`)
     // 走廊里的「开始」：解锁音频后人开始往前走，右门黑场结束才进入入场导演层
     setCorridorState('playing')
   }

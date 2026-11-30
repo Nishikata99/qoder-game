@@ -8,7 +8,6 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
-import { VignetteShader } from 'three/addons/shaders/VignetteShader.js'
 import {
   ITEM_CATALOG,
   evaluateHand,
@@ -24,7 +23,7 @@ import {
 import { TextureFactory } from './TextureFactory'
 import { ItemActions, type ItemActionCue, type ItemActionStatus } from './ItemActions'
 import { itemActionCamera, BLOOD_ANTE_SLOT } from './itemActionConfig'
-import type { GameEvent } from '../game/GameEngine'
+import type { GameEvent, ItemGrant } from '../game/GameEngine'
 import { BOSS_POSE_PROFILES, BossPoseController, shouldRespawnBossPose, type BossPoseState } from './BossPose'
 
 export interface ItemHoverPayload {
@@ -176,7 +175,7 @@ interface ItemEntry {
   materials: THREE.MeshStandardMaterial[]
 }
 
-type SupplyTrayState = 'closed' | 'opening' | 'open' | 'picking' | 'picked' | 'closing'
+type SupplyTrayState = 'closed' | 'opening' | 'open' | 'picking' | 'picked' | 'closing' | 'granting'
 
 /** 一块补给托盘：升降组载着候选格和道具一起沉下去/升起来 */
 interface SupplyTrayView {
@@ -270,6 +269,7 @@ interface ScorePlate {
   readonly ctx: CanvasRenderingContext2D
   readonly texture: THREE.CanvasTexture
   readonly mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>
+  readonly baseScale: THREE.Vector2
   key: string
 }
 
@@ -301,6 +301,11 @@ const GOTHIC_TABLE_PANEL_HALF = 0.62
 const GOTHIC_TABLE_PANEL_TOP = 0.525
 const GOTHIC_TABLE_FIT_HALF_X = 3.0
 const GOTHIC_TABLE_FIT_HALF_Z = 2.35
+/** 对局默认机位：桌子中轴上、桌面以上 1.64m、俯角约 10°，让对手正对进画。
+ *  机位必须和桌面中轴对齐（x=0），否则贴片/按键/吊灯全往一侧偏，看起来“歪”。 */
+const TABLE_VIEW_POSITION = new THREE.Vector3(0, 2.62, 5.02)
+const TABLE_VIEW_LOOKAT = new THREE.Vector3(0, 1.18, -3.3)
+const ACTION_BUTTON_SCALE = 0.82
 /** 叙事转头惊吓的包络时长：快攻慢释 */
 const HEAD_SNAP_LIFE = 0.9
 
@@ -337,6 +342,36 @@ const GrainShader = {
     }
   `,
 }
+/** 自写的乘性暗角：three 自带 VignetteShader 是“向 1-darkness 灰混”，
+ *  在接近纯黑的场景里会把画框四周抬成雾白。这里只做乘性压暗，数值越大角越暗 */
+const FrameVignetteShader = {
+  name: 'FrameVignetteShader',
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    offset: { value: 1.0 },
+    darkness: { value: 0.85 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float offset;
+    uniform float darkness;
+    varying vec2 vUv;
+    void main() {
+      vec4 texel = texture2D(tDiffuse, vUv);
+      vec2 uv = (vUv - vec2(0.5)) * offset;
+      float d = smoothstep(0.55, 1.0, dot(uv, uv) * 2.0);
+      float strength = clamp(darkness, 0.0, 1.2) * 0.2;
+      gl_FragColor = vec4(texel.rgb * (1.0 - strength * d), texel.a);
+    }
+  `,
+}
 /** 顶层常量便于 Rollup 静态求值，让取样代码整段在 production 被摇树移除 */
 const devStatsEnabled = import.meta.env.DEV
 const CARD_W = 0.3
@@ -352,15 +387,23 @@ const SCORE_PLATE_H = 0.46
 const SCORE_PLATE_POS: Readonly<Record<ActorId, THREE.Vector2>> = {
   // 玩家贴片比 Boss 侧略靠桌心：近侧按键帽在透视里会盖住下缘
   player: new THREE.Vector2(0, 1.3),
-  boss: new THREE.Vector2(0, -1.62),
+  // Boss 侧右邻道具格第 5 格，右移会压到格框，整体往左让 20cm
+  boss: new THREE.Vector2(-0.21, -1.545),
 }
 /** Boss 侧离镜头远、视角更斜，贴片按比例放大才能与玩家侧同样好读 */
 const SCORE_PLATE_SCALE: Readonly<Record<ActorId, number>> = { player: 1, boss: 1.55 }
+/** 纵深缩放：Boss 贴片压扁纵深，把圈顶从对沿键帽底下抽回来，近侧又不压到暗牌 */
+const SCORE_PLATE_DEPTH: Readonly<Record<ActorId, number>> = { player: 1, boss: 1.5 }
 /** 对面贴片立起一点正对镜头，否则远侧透视会把字压扁；0 = 平贴台呢。
- * 倾角不能太大：立牌太高会把对沿那组镜像按键整个挡住。 */
-const SCORE_PLATE_TILT: Readonly<Record<ActorId, number>> = { player: 0, boss: 0.28 }
+ * 倾角两头都有限制：太大立牌会挡对沿按键、椭圆顶越过桌沿围栏；太小字被压扁。 */
+const SCORE_PLATE_TILT: Readonly<Record<ActorId, number>> = { player: 0, boss: 0.12 }
+/** 椭圆印刷圈的贴图参数：Boss 侧圈更扁、横向收窄，圈顶避开键帽、圈右避开道具格 */
+const SCORE_RING: Readonly<Record<ActorId, { cy: number; rx: number; ry: number }>> = {
+  player: { cy: 96, rx: 238, ry: 76 },
+  boss: { cy: 92, rx: 212, ry: 60 },
+}
 /** 游戏主镜头机位，用于让 Boss 贴片转向观众 */
-const SCORE_PLATE_VIEW = new THREE.Vector3(0, 3.62, 4.92)
+const SCORE_PLATE_VIEW = TABLE_VIEW_POSITION.clone()
 
 /** 放大镜特写的保持时长：读数后镜头自动落回桌面机位 */
 const MAGNIFY_HOLD_SECONDS = 2.2
@@ -430,9 +473,9 @@ const CHAPTER_MOOD: ReadonlyArray<{
   readonly flicker: number
   readonly lampDrop: number
 }> = [
-  { fog: 0.042, vignette: 0.85, grain: 0.04, fov: 48, flicker: 1, lampDrop: 0 },
-  { fog: 0.05, vignette: 0.95, grain: 0.07, fov: 46, flicker: 1.3, lampDrop: 0.3 },
-  { fog: 0.06, vignette: 1.05, grain: 0.1, fov: 44, flicker: 1.6, lampDrop: 0.6 },
+  { fog: 0.042, vignette: 0.85, grain: 0.04, fov: 42, flicker: 1, lampDrop: 0 },
+  { fog: 0.05, vignette: 0.95, grain: 0.07, fov: 41, flicker: 1.3, lampDrop: 0.3 },
+  { fog: 0.06, vignette: 1.05, grain: 0.1, fov: 40, flicker: 1.6, lampDrop: 0.6 },
 ]
 
 /** Blender 导出的模型，键名与 public/models/*.glb 对应 */
@@ -959,12 +1002,12 @@ export class SceneManager {
   private pumpSlide: THREE.Object3D | null = null
   private pumpBaseZ = 0
 
-  private cameraBase = new THREE.Vector3(0, 3.62, 4.92)
-  private cameraLookAt = new THREE.Vector3(0, 1.02, -0.62)
-  private readonly cameraFrom = new THREE.Vector3(0, 3.62, 4.92)
-  private readonly lookFrom = new THREE.Vector3(0, 1.02, -0.62)
-  private readonly cameraTo = new THREE.Vector3(0, 3.62, 4.92)
-  private readonly lookTo = new THREE.Vector3(0, 1.02, -0.62)
+  private cameraBase = TABLE_VIEW_POSITION.clone()
+  private cameraLookAt = TABLE_VIEW_LOOKAT.clone()
+  private readonly cameraFrom = TABLE_VIEW_POSITION.clone()
+  private readonly lookFrom = TABLE_VIEW_LOOKAT.clone()
+  private readonly cameraTo = TABLE_VIEW_POSITION.clone()
+  private readonly lookTo = TABLE_VIEW_LOOKAT.clone()
   private cameraBlend = 1
   private cameraBlendDuration = 1
   private cameraBlendStartedAt = 0
@@ -1039,6 +1082,9 @@ export class SceneManager {
   private levelLookIndex = 0
   private currentLevelIndex = 0
   private lastSnapshot: GameSnapshot | null = null
+  /** 发放演出进行中：发牌闸门要等它播完；对应道具暂不进道具栏，避免托盘与格子同屏重复 */
+  private grantPresentationBusy = false
+  private grantHide: Partial<Record<ActorId, number>> = {}
   /** 玩家持枪选目标时，桌面拾取改为「先点枪，再点双方血袋架」 */
   private targetPickActive = false
   /** 窃贼手套选目标中：只允许悬停/点击对手道具，点回自己的手套取消 */
@@ -1113,7 +1159,7 @@ export class SceneManager {
     this.grainPass = new ShaderPass(GrainShader)
     this.composer.addPass(this.grainPass)
 
-    this.vignettePass = new ShaderPass(VignetteShader)
+    this.vignettePass = new ShaderPass(FrameVignetteShader)
     this.vignettePass.uniforms.offset!.value = 1.0
     this.vignettePass.uniforms.darkness!.value = 0.85
     this.composer.addPass(this.vignettePass)
@@ -1844,8 +1890,8 @@ export class SceneManager {
       case 'table':
       default:
         return {
-          position: new THREE.Vector3(0, 3.62, 4.92),
-          lookAt: new THREE.Vector3(0, 1.02, -0.62),
+          position: TABLE_VIEW_POSITION.clone(),
+          lookAt: TABLE_VIEW_LOOKAT.clone(),
           fov: CHAPTER_MOOD[this.chapterIndex]!.fov,
         }
     }
@@ -3578,6 +3624,7 @@ export class SceneManager {
           this.shot === 'table' &&
           this.cameraBlend >= 1 &&
           !this.isBloodCloseupActive() &&
+          !this.grantPresentationBusy &&
           (!this.bossPlanted || this.bossPose.state() === 'idle')
         // 兜底 8 秒：任何异常都不能把发牌锁死
         if (settled || performance.now() - startedAt > 8000) {
@@ -4701,14 +4748,18 @@ export class SceneManager {
   }
 
   private buildActionButtons(): void {
+    // 两键仍相贴：间距 = 键宽 × 缩放，键体整体缩到 0.82 后一并内收，远离右侧道具格
+    const side = 0.32 * ACTION_BUTTON_SCALE
     for (const [index, action] of (['hit', 'stand'] as const).entries()) {
-      const button = this.makeActionButton(action, index === 0 ? -0.35 : 0.35, 2.05, 0)
+      // 低机位下按键的投影会同时压住点数贴片和右侧道具格：内收到 ±side（两键相贴）、
+      // 前移到桌沿，再用紧凑键体（见 makeActionButton）把键帽降低约 9cm
+      const button = this.makeActionButton(action, index === 0 ? -side : side, 2.12, 0)
       this.scene.add(button.root)
       this.actionButtons.set(action, button)
     }
     // 对沿镜像一组：只作桌面对称陈列，按道具惯例转 180° 朝 Boss，不参与拾取/悬停
     for (const [index, action] of (['hit', 'stand'] as const).entries()) {
-      const button = this.makeActionButton(action, index === 0 ? 0.35 : -0.35, -2.22, Math.PI)
+      const button = this.makeActionButton(action, index === 0 ? side : -side, -2.12, Math.PI)
       button.root.name = `TableActionBoss-${action}`
       button.face.emissiveIntensity = 0.06
       button.indicator.emissiveIntensity = 0.02
@@ -4723,19 +4774,23 @@ export class SceneManager {
     const root = new THREE.Group()
     root.name = `TableAction-${action}`
     root.userData.tableAction = action
-    root.position.set(x, TABLE_TOP + 0.12, z)
+    // 紧凑键体：底座抬到台面上 0.06，键帽顶约高台面 0.13（原来是 0.22）。
+    // 低机位投影因此不再盖住点数贴片/道具格，同时仍留出底部间隙不出画
+    // 整体缩放 0.82；按压位移是局部坐标，会随缩放等比减小
+    root.scale.setScalar(ACTION_BUTTON_SCALE)
+    root.position.set(x, TABLE_TOP + 0.06 + 0.025 * ACTION_BUTTON_SCALE, z)
     root.rotation.order = 'YXZ'
     root.rotation.set(0.2, yaw, 0)
-    const socket = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.09, 0.44), iron)
+    const socket = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.05, 0.44), iron)
     socket.castShadow = true
     socket.receiveShadow = true
     root.add(socket)
-    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.59, 0.025, 0.39), brass)
-    bezel.position.y = 0.052
+    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.59, 0.018, 0.39), brass)
+    bezel.position.y = 0.03
     root.add(bezel)
     const cap = new THREE.Group()
-    cap.position.y = 0.075
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.53, 0.055, 0.33), iron)
+    cap.position.y = 0.044
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.53, 0.028, 0.33), iron)
     body.castShadow = true
     cap.add(body)
 
@@ -4760,11 +4815,13 @@ export class SceneManager {
     }
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillStyle = '#ead7ad'
+    // 去掉页面压暗层后按键字会被桌面灯顶到接近全白：字色比原先压暗两档，
+    // 只留低强度自发光保证暗处可读
+    ctx.fillStyle = '#c2ab84'
     ctx.font = 'bold 92px "Microsoft YaHei", sans-serif'
     ctx.fillText(action === 'hit' ? '要牌' : '停牌', 256, 131)
     ctx.font = '30px Georgia, serif'
-    ctx.fillStyle = '#bc9b6b'
+    ctx.fillStyle = '#8f7351'
     ctx.fillText(action === 'hit' ? 'H  ·  HIT' : 'S  ·  STAND', 256, 237)
     const texture = new THREE.CanvasTexture(canvas)
     texture.colorSpace = THREE.SRGBColorSpace
@@ -4775,7 +4832,7 @@ export class SceneManager {
     })
     const label = new THREE.Mesh(new THREE.PlaneGeometry(0.525, 0.325), face)
     label.rotation.x = -Math.PI / 2
-    label.position.y = 0.028
+    label.position.y = 0.015
     cap.add(label)
     root.add(cap)
     const indicator = new THREE.MeshStandardMaterial({
@@ -4783,11 +4840,11 @@ export class SceneManager {
       roughness: 0.45, metalness: 0.35,
     })
     const light = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.012, 0.014), indicator)
-    light.position.set(0, 0.066, -0.189)
+    light.position.set(0, 0.034, -0.189)
     root.add(light)
     for (const screwX of [-0.282, 0.282]) {
       const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.008, 8), brass)
-      screw.position.set(screwX, 0.057, 0.165)
+      screw.position.set(screwX, 0.026, 0.165)
       root.add(screw)
     }
     return { root, cap, face, indicator, texture, pressedUntil: 0 }
@@ -5003,15 +5060,15 @@ export class SceneManager {
       const active = this.playerButtonPress?.action === action && this.playerButtonPress.time < 0.3
       const pressed = active || this.elapsed < button.pressedUntil || this.actionPressed === action
       const hovered = actionEnabled && this.actionHovered === action
-      const target = pressed ? 0.05 : hovered ? 0.098 : 0.075
+      const target = pressed ? 0.026 : hovered ? 0.064 : 0.044
       button.cap.position.y += (target - button.cap.position.y) * Math.min(1, dt * 28)
-      button.face.emissiveIntensity = active ? 0.5 : actionEnabled ? (hovered ? 0.42 : 0.24) : 0.06
+      button.face.emissiveIntensity = active ? 0.3 : actionEnabled ? (hovered ? 0.24 : 0.18) : 0.05
       button.indicator.emissiveIntensity = active ? 3.2 : actionEnabled ? (hovered ? 2.6 : 1.4) : 0.02
     }
     for (const [action, button] of this.bossActionButtons) {
       const active = this.bossButtonPress?.action === action && this.bossButtonPress.time < 0.3
       const pressed = active || this.elapsed < button.pressedUntil
-      const target = pressed ? 0.05 : 0.075
+      const target = pressed ? 0.026 : 0.044
       button.cap.position.y += (target - button.cap.position.y) * Math.min(1, dt * 28)
       button.face.emissiveIntensity = active ? 0.5 : 0.06
       button.indicator.emissiveIntensity = active ? 3.2 : 0.02
@@ -6329,7 +6386,10 @@ export class SceneManager {
 
   private syncItems(snapshot: GameSnapshot): void {
     for (const actor of ['player', 'boss'] as const) {
-      const list = actor === 'player' ? snapshot.player.items : snapshot.boss.items
+      const all = actor === 'player' ? snapshot.player.items : snapshot.boss.items
+      // 正在托盘里"弹现"的几件先不进格子，演出结束再落格，避免同件道具两处同屏
+      const hiddenCount = this.grantHide[actor] ?? 0
+      const list = hiddenCount > 0 ? all.slice(0, Math.max(0, all.length - hiddenCount)) : all
       const wanted = new Map<string, { item: ItemId; index: number }>()
       list.forEach((item, index) => {
         wanted.set(`${actor}-${item}-${index}`, { item, index })
@@ -6891,7 +6951,7 @@ export class SceneManager {
     }
   }
 
-  /** 由快照驱动：两边托盘同节奏——候选升起、随机留下的那件随托盘升回 */
+  /** 由快照驱动：门前补给整盘升起、停留后连盘沉下带走（玩家与 Boss 同一套） */
   private syncSupply(snapshot: GameSnapshot): void {
     const trays = this.supplyTrays
     if (!trays) return
@@ -6917,6 +6977,8 @@ export class SceneManager {
     options: readonly ItemId[],
     pick: ItemId | null,
   ): void {
+    // 发放演出自己管托盘，快照驱动的开合先让位
+    if (tray.state === 'granting') return
     if (!this.supplyRevealAllowed) {
       this.closeSupplyTray(tray)
       return
@@ -7099,6 +7161,165 @@ export class SceneManager {
           },
         })
       },
+    })
+  }
+
+  /** 平局/重装/满点补给：复用左托盘整盘升起，道具随盘现身，停留后连盘沉下发放 */
+  playItemGrant(grant: ItemGrant): Promise<void> {
+    if (this.disposed) return Promise.resolve()
+    this.grantPresentationBusy = true
+    // 立刻遮住这几件：引擎先入包再发事件，不先藏就会同屏出现在托盘和道具栏
+    for (const entry of grant.grants) {
+      if (entry.items.length > 0) this.grantHide[entry.actor] = entry.items.length
+    }
+    if (this.lastSnapshot) this.syncItems(this.lastSnapshot)
+    return this.runItemGrant(grant)
+      .catch(() => undefined)
+      .finally(() => {
+        this.grantPresentationBusy = false
+        if (this.lastSnapshot && !this.disposed) this.syncItems(this.lastSnapshot)
+      })
+  }
+
+  private async runItemGrant(grant: ItemGrant): Promise<void> {
+    const trays = this.supplyTrays
+    if (!trays) return
+    // 重装补给排在右侧子弹特写之后：这次重装一定伴随装填特写，等它开过并收镜再弹
+    if (grant.reason === 'reload') {
+      const startedAt = performance.now()
+      let sawBulletTray = false
+      while (!this.disposed && performance.now() - startedAt < 12000) {
+        if (this.bulletTray?.active) sawBulletTray = true
+        if (
+          sawBulletTray &&
+          !this.bulletTray?.active &&
+          !this.isBloodCloseupActive() &&
+          this.shot === 'table'
+        ) {
+          break
+        }
+        await this.waitMs(120)
+      }
+      if (this.disposed) return
+    }
+    const actor = grant.grants[0]?.actor
+    const cutShot = grant.reason === 'perfect' && actor ? (actor === 'player' ? 'supply' : 'supplyBoss') : null
+    if (cutShot) this.setShot(cutShot, 0.9)
+    const tasks: Promise<void>[] = []
+    for (const entry of grant.grants) {
+      if (entry.items.length === 0) continue
+      const tray = trays[entry.actor]
+      if (!tray) continue
+      tasks.push(this.playTrayGrant(tray, entry.items))
+    }
+    await Promise.all(tasks)
+    for (const entry of grant.grants) delete this.grantHide[entry.actor]
+    if (cutShot && this.shot === cutShot) this.resetShot(0.8)
+  }
+
+  private waitMs(ms: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, ms))
+  }
+
+  private playTrayGrant(tray: SupplyTrayView, items: readonly ItemId[]): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      // 兜底：场景销毁或演出被打断时也不能把引擎锁死
+      window.setTimeout(finish, 8000)
+      tray.generation += 1
+      const generation = tray.generation
+      tray.state = 'granting'
+      tray.order = [...items]
+      tray.picked = null
+      tray.pendingPick = null
+      tray.riseCued = false
+      this.clearTrayItems(tray)
+      tray.slots.visible = true
+      this.layoutSupplySlots(tray, items.length)
+      const down = -SUPPLY_TRAY.travel
+      const from = tray.lift.position.y
+      const light = tray.light
+      const hide = this.reducedMotion ? 0.12 : 0.3
+      const rise = this.reducedMotion ? 0.3 : 0.55
+      const hold = this.reducedMotion ? 450 : 900
+      const sink = this.reducedMotion ? 0.3 : 0.5
+      const settle = this.reducedMotion ? 0.2 : 0.4
+      this.tween({
+        duration: hide,
+        onUpdate: (t) => {
+          if (generation !== tray.generation) return
+          tray.lift.position.y = from + (down - from) * easeInOutCubic(t)
+        },
+        onComplete: () => {
+          if (generation !== tray.generation) {
+            finish()
+            return
+          }
+          for (const [index, item] of items.entries()) this.spawnSupplyItem(tray, item, index, items.length)
+          this.cueSupplyTrayRise(tray)
+          this.tween({
+            duration: rise,
+            delay: 0.06,
+            onUpdate: (t) => {
+              if (generation !== tray.generation) return
+              const eased = easeOutCubic(t)
+              tray.lift.position.y = down + (0 - down) * eased
+              light.intensity = (tray.actor === 'player' ? 1.25 : 1.0) * eased
+            },
+            onComplete: () => {
+              if (generation !== tray.generation) {
+                finish()
+                return
+              }
+              window.setTimeout(() => {
+                if (generation !== tray.generation) {
+                  finish()
+                  return
+                }
+                this.tween({
+                  duration: sink,
+                  onUpdate: (t) => {
+                    if (generation !== tray.generation) return
+                    tray.lift.position.y = 0 + (down - 0) * easeInOutCubic(t)
+                  },
+                  onComplete: () => {
+                    if (generation !== tray.generation) {
+                      finish()
+                      return
+                    }
+                    this.clearTrayItems(tray)
+                    tray.slots.visible = false
+                    this.tween({
+                      duration: settle,
+                      delay: 0.05,
+                      onUpdate: (t) => {
+                        if (generation !== tray.generation) return
+                        const eased = easeOutCubic(t)
+                        tray.lift.position.y = down + (0 - down) * eased
+                        light.intensity = (tray.actor === 'player' ? 1.25 : 1.0) * (1 - eased)
+                      },
+                      onComplete: () => {
+                        if (generation !== tray.generation) {
+                          finish()
+                          return
+                        }
+                        tray.state = 'closed'
+                        tray.order = []
+                        finish()
+                      },
+                    })
+                  },
+                })
+              }, hold)
+            },
+          })
+        },
+      })
     })
   }
 
@@ -8002,18 +8223,19 @@ export class SceneManager {
       })
       const mesh = new THREE.Mesh(geometry, material)
       const scale = SCORE_PLATE_SCALE[actor]
+      const depth = SCORE_PLATE_DEPTH[actor]
       const tilt = SCORE_PLATE_TILT[actor]
       const pos = SCORE_PLATE_POS[actor]
       mesh.rotation.order = 'YXZ'
       // 立起的贴片绕中心翻转：抬高半个贴片高度，让贴近镜头的一边仍贴着台呢
       const yaw = tilt > 0 ? Math.atan2(-pos.x, SCORE_PLATE_VIEW.z - pos.y) : 0
       mesh.rotation.set(-Math.PI / 2 + tilt, yaw, 0)
-      const lift = tilt > 0 ? Math.sin(tilt) * (SCORE_PLATE_H * scale) / 2 + 0.03 : 0
+      const lift = tilt > 0 ? Math.sin(tilt) * (SCORE_PLATE_H * depth) / 2 + 0.03 : 0
       mesh.position.set(pos.x, SCORE_PLATE_Y + lift, pos.y)
-      mesh.scale.setScalar(scale)
+      mesh.scale.set(scale, depth, 1)
       mesh.renderOrder = 4
       this.scene.add(mesh)
-      this.scorePlates.set(actor, { ctx, texture, mesh, key: 'empty' })
+      this.scorePlates.set(actor, { ctx, texture, mesh, baseScale: new THREE.Vector2(scale, depth), key: 'empty' })
     }
   }
 
@@ -8044,11 +8266,14 @@ export class SceneManager {
       })
       if (!dealt) continue
       const mesh = plate.mesh
-      const base = SCORE_PLATE_SCALE[actor]
+      const base = plate.baseScale
       this.tween({
         duration: 0.45,
-        onUpdate: (t) => mesh.scale.setScalar(base * (1 + Math.sin(t * Math.PI) * 0.05)),
-        onComplete: () => mesh.scale.setScalar(base),
+        onUpdate: (t) => {
+          const k = 1 + Math.sin(t * Math.PI) * 0.05
+          mesh.scale.set(base.x * k, base.y * k, 1)
+        },
+        onComplete: () => mesh.scale.set(base.x, base.y, 1),
       })
     }
   }
@@ -8097,8 +8322,9 @@ export class SceneManager {
     ctx.fillRect(0, 0, w, h)
 
     // 一圈椭圆印刷线，像台呢自带的标记，也让点数更容易被眼睛抓到
+    const ring = SCORE_RING[actor]
     ctx.beginPath()
-    ctx.ellipse(w / 2, 96, 238, 76, 0, 0, Math.PI * 2)
+    ctx.ellipse(w / 2, ring.cy, ring.rx, ring.ry, 0, 0, Math.PI * 2)
     ctx.strokeStyle = info.busted
       ? isPlayer
         ? 'rgba(154,135,103,0.22)'
@@ -8109,38 +8335,66 @@ export class SceneManager {
     ctx.lineWidth = 7
     ctx.stroke()
 
-    // 主数字 + Boss 暗牌「+ ?」+ 动态目标后缀
+    // 原版层次：大字总点数（Impact）+ 小字「+ ?」与目标后缀（雅黑），不做强行同字号。
+    // 只做贴圈适配：行宽/数字高度超出印刷圈时整体等比缩小，避免两位数再顶出去。
+    const fontK = isPlayer ? 1 : 1.12
     const numText = String(info.total)
     const suffixText = `/${info.target}`
-    const numFont = '700 132px Impact, "Arial Black", "Microsoft YaHei", sans-serif'
-    const smallFont = '600 62px "Microsoft YaHei", sans-serif'
-    spaced.letterSpacing = '0px'
-    ctx.font = numFont
-    const numW = ctx.measureText(numText).width
-    ctx.font = smallFont
-    const qW = info.hidden ? ctx.measureText('+ ?').width : 0
-    const suffixW = ctx.measureText(suffixText).width
     const gap = info.hidden ? 18 : 0
     const suffixGap = 10
-    const contentW = numW + gap + qW + suffixGap + suffixW
+    const numFontFor = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const smallFontFor = (size: number) => `600 ${size}px "Microsoft YaHei", "Segoe UI", sans-serif`
+    spaced.letterSpacing = '0px'
+    const measure = (scale: number) => {
+      const numSize = Math.max(24, Math.round(132 * fontK * scale))
+      const smallSize = Math.max(14, Math.round(62 * fontK * scale))
+      ctx.font = numFontFor(numSize)
+      const numBox = ctx.measureText(numText)
+      const numW = numBox.width
+      const numH = numBox.actualBoundingBoxAscent + numBox.actualBoundingBoxDescent
+      ctx.font = smallFontFor(smallSize)
+      const qW = info.hidden ? ctx.measureText('+ ?').width : 0
+      const suffixW = ctx.measureText(suffixText).width
+      return {
+        numSize,
+        smallSize,
+        numW,
+        qW,
+        suffixW,
+        numH,
+        contentW: numW + gap + qW + suffixGap + suffixW,
+      }
+    }
+    let scale = 1
+    let m = measure(scale)
+    const maxW = ring.rx * 2 - 36
+    const maxH = ring.ry * 2 - 14
+    if (m.contentW > maxW) scale *= maxW / m.contentW
+    if (m.numH > maxH) scale *= maxH / m.numH
+    if (scale < 1) m = measure(Math.max(0.55, scale))
+    if (m.contentW > maxW) m = measure(Math.max(0.4, scale * maxW / m.contentW))
+    const { numSize, smallSize, numW, qW, suffixW, contentW } = m
     const left = (w - contentW) / 2
     const numX = left + numW / 2
     const qX = left + numW + gap + qW / 2
     const suffixX = left + numW + gap + qW + suffixGap + suffixW / 2
 
-    ctx.font = numFont
+    ctx.font = numFontFor(numSize)
     ctx.lineJoin = 'round'
     ctx.strokeStyle = 'rgba(6,10,7,0.55)'
-    ctx.lineWidth = 11
+    ctx.lineWidth = Math.max(5, Math.round(11 * Math.min(1, numSize / (132 * fontK))))
     ctx.strokeText(numText, numX, 100)
     ctx.shadowColor = 'rgba(0,0,0,0.65)'
     ctx.shadowBlur = 14
     ctx.shadowOffsetY = 6
     ctx.fillStyle = ink
     ctx.fillText(numText, numX, 100)
-    ctx.font = smallFont
+    ctx.shadowColor = 'transparent'
+    ctx.shadowBlur = 0
+    ctx.shadowOffsetY = 0
+    ctx.font = smallFontFor(smallSize)
     ctx.strokeStyle = 'rgba(6,10,7,0.45)'
-    ctx.lineWidth = 6
+    ctx.lineWidth = Math.max(4, Math.round(6 * Math.min(1, smallSize / (62 * fontK))))
     if (info.hidden) {
       ctx.strokeText('+ ?', qX, 110)
       ctx.fillStyle = dim
@@ -8149,9 +8403,6 @@ export class SceneManager {
     ctx.strokeText(suffixText, suffixX, 110)
     ctx.fillStyle = dim
     ctx.fillText(suffixText, suffixX, 110)
-    ctx.shadowColor = 'transparent'
-    ctx.shadowBlur = 0
-    ctx.shadowOffsetY = 0
 
     // 爆牌：数字上一道划叉，不用读字也能认出
     if (info.busted) {

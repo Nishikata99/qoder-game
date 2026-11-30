@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { SoundEngine } from './audio/SoundEngine'
 import gameData from './data/game.json'
 import beatsData from './data/beats.json'
@@ -57,10 +57,29 @@ function clueLines(key: 'level1' | 'level3'): readonly ClueLine[] {
   }))
 }
 
+/** 战报里的弹仓余量：实弹数字红、空弹数字蓝；其余文字保持原样 */
+function renderLogLine(line: string): ReactNode {
+  const nodes: ReactNode[] = []
+  let last = 0
+  for (const match of line.matchAll(/(\d+)(\s*)(实|空)/g)) {
+    const index = match.index ?? 0
+    if (index > last) nodes.push(line.slice(last, index))
+    nodes.push(
+      <span key={`c${index}`} className={match[3] === '实' ? 'text-[#ff5a3c]' : 'text-[#4f9dff]'}>
+        {match[1]}
+      </span>,
+    )
+    nodes.push(`${match[2]}${match[3]}`)
+    last = index + match[0].length
+  }
+  if (last < line.length) nodes.push(line.slice(last))
+  return nodes.length > 0 ? nodes : line
+}
+
 const GUIDE_LINES = [
   '比 21 点：要牌或停牌；赢下这轮，枪就归你。牌库只有 1–11 共 11 张，没有 J/Q/K。',
   '枪口由你定：射它，或射自己。对自己开空膛不拿道具，直接结束这次开枪。',
-  '三层赎契：每层血袋重置；清层后从门前补给里随机收下一件，自动进门。',
+  '三层赎契：每层血袋重置；清层后门前摆出的补给全部带走，自动进门。',
 ] as const
 
 const NARRATIVE_SEEN: Readonly<Record<NarrativeMode, string>> = {
@@ -1068,10 +1087,12 @@ export default function App() {
   // 2D 过场（关卡间/结局）与叙事导演层都会占满画面，HUD 与各种提示要一起让位
   const narrativeActive = narrative !== null || cutscene !== null
 
-  // 覆盖层期间挂起弹盘特写，覆盖层结束后补播，避免新层开场特写被 2D 过场盖掉
+  // 覆盖层与线索对白期间挂起弹盘特写，结束后补播：否则特写会把刚开播的台词（Boss 句锚在人物身上）吞掉。
+  // pendingClueRef 也计入：入场结束那一帧对白还没落地，不能在这几毫秒里把 hold 放开
+  const overlayHeld = narrativeActive || clueLine !== null || pendingClueRef.current !== null
   useEffect(() => {
-    sceneRef.current?.setOverlayHold(narrativeActive)
-  }, [narrativeActive])
+    sceneRef.current?.setOverlayHold(overlayHeld)
+  }, [overlayHeld])
 
   // DEV 专用验证口：生产构建被 import.meta.env.DEV 摇掉，不随游戏发布
   if (import.meta.env.DEV) {
@@ -1326,17 +1347,17 @@ export default function App() {
       </div>
 
       {/* Corner utilities: volume + codex.
-          窄屏横排贴底避开桌沿按键；只有枪口选择阶段抬到操作栏上方，
-          首回合提示显示期间先让位（提示条占同一条底边） */}
+          挪到左下角，给右侧道具格和停牌键让出视野；窄屏横排贴底避开桌沿按键，
+          只有枪口选择阶段抬到操作栏上方，首回合提示显示期间先让位（提示条占同一条底边） */}
       <div
-        className={`absolute right-4 bottom-4 flex flex-col items-end gap-2 transition-opacity duration-700 max-[420px]:right-3 max-[420px]:flex-row max-[420px]:items-center ${
+        className={`absolute left-4 bottom-4 flex flex-col items-start gap-2 transition-opacity duration-700 max-[420px]:left-3 max-[420px]:flex-row max-[420px]:items-center ${
           snapshot?.phase === 'targeting' && snapshot?.pendingShot === 'player'
             ? 'max-[420px]:bottom-[6.25rem]'
             : 'max-[420px]:bottom-4'
         } ${showFirstTurnHint ? 'corner-tools--defer' : ''} ${
           narrativeActive ? 'pointer-events-none opacity-0' : 'opacity-100'
         }`}
-        style={{ right: 'max(1rem, var(--safe-right))' }}
+        style={{ left: 'max(1rem, var(--safe-left))' }}
       >
         <button
           type="button"
@@ -1400,7 +1421,7 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Supply beat: 候选升上桌后随机留下一件，不再需要玩家点击。 */}
+      {/* Supply beat: 门前补给全部带走，不需要玩家点击。 */}
       {phase === 'supply' && snapshot ? (
         <div className="pointer-events-none absolute inset-x-0 top-[8%] z-30 flex justify-center px-4">
           <div className="flex flex-col items-center gap-1.5 border border-rust-500/30 bg-abyss-900/80 px-8 py-3 text-center shadow-lg shadow-black/60 backdrop-blur-sm">
@@ -1408,40 +1429,33 @@ export default function App() {
               <span className="text-[9px] tracking-[0.45em] text-rust-400/75 uppercase">before the next door</span>
               <span className="font-display text-lg text-bone-200">门前的补给</span>
               <span className="text-[11px] tracking-[0.1em] text-rust-300/75">
-                {snapshot.paused ? '已暂停' : snapshot.supplyPick ? '已替你留下一件' : '随机留下一件'}
+                {snapshot.paused ? '已暂停' : '全部带走'}
               </span>
             </div>
             <div className="flex items-center gap-4 text-[11px]">
               {snapshot.supplyOptions.map((item) => (
-                <span
-                  key={item}
-                  className={
-                    item === snapshot.supplyPick
-                      ? 'font-display text-bone-100'
-                      : 'font-display text-bone-200/35'
-                  }
-                >
+                <span key={item} className="font-display text-bone-100">
                   {ITEM_CATALOG[item].name}
                 </span>
               ))}
             </div>
             <p className="text-[9px] tracking-[0.22em] text-bone-200/30 uppercase">
-              {snapshot.supplyPick ? '补给随身 · 下一道门即将开启' : '看完自动开门 · 无需操作'}
+              补给随身 · 下一道门即将开启
             </p>
           </div>
         </div>
       ) : null}
 
-      {/* Boss supply beat: 玩家选完后镜头切到它那侧的托盘，看它带走一件。 */}
+      {/* Boss supply beat: 镜头切到它那侧的托盘，看它把补给全部收走。 */}
       {phase === 'bossSupply' && snapshot ? (
         <div className="pointer-events-none absolute inset-x-0 top-[8%] z-30 flex justify-center px-4">
           <div className="flex flex-col items-center gap-1.5 border border-rust-500/25 bg-abyss-900/75 px-8 py-2.5 text-center shadow-lg shadow-black/60 backdrop-blur-sm">
             <div className="flex items-baseline gap-3">
               <span className="text-[9px] tracking-[0.45em] text-rust-400/70 uppercase">same table, one more hand</span>
-              <span className="font-display text-base text-bone-200/90">它也伸手挑了一件</span>
+              <span className="font-display text-base text-bone-200/90">它也收走了补给</span>
             </div>
             <p className="text-[9px] tracking-[0.22em] text-bone-200/30 uppercase">
-              它把补给收进斗篷 · 下一层的门就快开了
+              补给收进斗篷 · 下一层的门就快开了
             </p>
           </div>
         </div>
@@ -1485,7 +1499,7 @@ export default function App() {
                   key={index}
                   className="text-[12px] leading-relaxed text-bone-200/55 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]"
                 >
-                  {narrativeLog(line, snapshot.levelIndex)}
+                  {renderLogLine(narrativeLog(line, snapshot.levelIndex))}
                 </p>
               ))}
             </div>

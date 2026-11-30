@@ -130,7 +130,7 @@ export interface LevelConfig {
   readonly hp: number
   /** 玩家生命：每层重置；第一关给足容错，之后收紧 */
   readonly playerHp: number
-  /** 开局发给双方的道具数 */
+  /** 门前补给数（也是下一层开局的持有数）：清层后门前摆几件就带几件 */
   readonly supply: number
   /** 弹仓打空重装时，发给双方的道具数 */
   readonly reloadSupply?: number
@@ -184,19 +184,25 @@ export interface GameSnapshot {
   /** 台面上的血注王牌；后打出的覆盖先前的 */
   readonly tableTrumps: Readonly<Record<ActorId, readonly TrumpId[]>>
   readonly unlockedItems: readonly ItemId[]
-  /** supply 阶段的三选一候选；其他阶段为空数组 */
+  /** supply 阶段的门前补给候选（全部带走）；其他阶段为空数组 */
   readonly supplyOptions: readonly ItemId[]
-  /** 系统在候选里替玩家抽中的那件；仅 supply 阶段，决定托盘留下哪一件 */
+  /** 已废弃的随机保留位；门前补给改版后恒为 null */
   readonly supplyPick: ItemId | null
   /** Boss 的补给候选；supply / bossSupply 阶段展示在它的托盘里 */
   readonly bossSupplyOptions: readonly ItemId[]
-  /** Boss 本次门前挑中的道具；仅 bossSupply 阶段（镜头切过去时它已经拿定） */
+  /** 已废弃的 Boss 随机保留位；门前补给改版后恒为 null */
   readonly bossSupplyPick: ItemId | null
   readonly inputLocked: boolean
   readonly paused: boolean
   /** 本场跨层累计回合数；round 仍是每层回合 */
   readonly runRounds: number
   readonly log: readonly string[]
+}
+
+/** 一次"道具发放"演出：平局/重装由场景自行安排，满点由引擎等它播完再继续 */
+export interface ItemGrant {
+  readonly reason: 'tie' | 'reload' | 'perfect'
+  readonly grants: readonly { readonly actor: ActorId; readonly items: readonly ItemId[] }[]
 }
 
 export type GameEvent =
@@ -244,8 +250,8 @@ export type GameEvent =
       readonly items: readonly ItemId[]
     }
   | { readonly type: 'supplyOffer'; readonly options: readonly ItemId[] }
-  | { readonly type: 'supplyPick'; readonly actor: ActorId; readonly item: ItemId }
-  | { readonly type: 'bossSupply'; readonly pick: ItemId }
+  | { readonly type: 'bossSupply' }
+  | { readonly type: 'itemsGranted'; readonly grant: ItemGrant }
   | {
       readonly type: 'checkpoint'
       readonly levelIndex: number
@@ -282,7 +288,6 @@ const BOSS_PROFILES: Readonly<Record<BossPersonality, BossProfile>> = {
 
 export const MAX_ITEMS = 8
 const LOG_LIMIT = 80
-const SUPPLY_OPTION_COUNT = 3
 /** 每种道具的同时持有上限：抽的时候只在没拿满的里面等概率挑 */
 const ITEM_CAP: Readonly<Record<ItemId, number>> = {
   magnifier: 8,
@@ -296,10 +301,8 @@ const ITEM_CAP: Readonly<Record<ItemId, number>> = {
 }
 /** 清层横幅先播完，再摆出补给候选 */
 const SUPPLY_DELAY_MS = 2600
-/** 候选升上桌后停留多久，再整盘沉下去只留选中件（托盘约 2.0s 升完，留出约 1.2s） */
+/** 门前补给整盘升上桌后停留多久，随后连盘沉下带走 */
 const SUPPLY_HOLD_MS = 3200
-/** 沉盘、筛掉未选中件、选中件升回桌面的时间；玩家与 Boss 共用 */
-const SUPPLY_PICK_BEAT_MS = 3000
 const SUIT_SYMBOLS: Readonly<Record<CardSuit, string>> = {
   spade: '♠',
   heart: '♥',
@@ -556,6 +559,8 @@ export class GameEngine {
   /** 场景演出闸门：枪放平、镜头回位后才允许重新发牌；测试/无场景时为 null */
   private presentationGate: (() => Promise<void>) | null = null
   private itemPresentationGate: (() => Promise<void>) | null = null
+  /** 满点补给的单方托盘特写闸门；平局/重装由场景按事件自行排队，不阻塞引擎 */
+  private grantPresentationGate: ((grant: ItemGrant) => Promise<void>) | null = null
   private itemPresentationPending = false
   private itemPresentationFinished = false
   private itemEvents: GameEvent[] | null = null
@@ -898,8 +903,6 @@ export class GameEngine {
         `门前的补给还在你身上：${carried.map((item) => `【${ITEM_CATALOG[item].name}】`).join('')}。`,
       )
     }
-    this.giveSupply(this.player, level.supply)
-    this.giveSupply(this.boss, level.supply)
     if (this.carryOverBoss.length > 0) {
       const carried = this.carryOverBoss
       this.carryOverBoss = []
@@ -1138,7 +1141,16 @@ export class GameEngine {
       this.log('轮盘发出空转的咔哒声。双方各摸一件补给。')
       this.dispatch({ type: 'tie', player: playerTotal, boss: bossTotal })
       this.publish()
+      // 平局补给走左托盘弹现：双方同时弹一件，播完再开下一回合
       this.phase = 'roundEnd'
+      const tieGrant: ItemGrant = {
+        reason: 'tie',
+        grants: [
+          ...(mine ? [{ actor: 'player' as const, items: [mine] }] : []),
+          ...(theirs ? [{ actor: 'boss' as const, items: [theirs] }] : []),
+        ],
+      }
+      if (tieGrant.grants.length > 0) await this.presentGrant(tieGrant)
       await this.wait(1600)
       if (!this.alive(token)) return
       void this.startRound(token)
@@ -1159,6 +1171,12 @@ export class GameEngine {
         ? `${winner === 'player' ? '你' : '它'}满点收局。发牌人多推来一件【${ITEM_CATALOG[bonus].name}】。`
         : `${winner === 'player' ? '你' : '它'}满点收局，但背包已经塞不下了。`)
       this.dispatch({ type: 'perfectWin', actor: winner, item: bonus })
+      if (bonus) {
+        this.publish()
+        // 满点单方特写：场景切到胜方托盘弹一件，播完再进入持枪阶段
+        await this.presentGrant({ reason: 'perfect', grants: [{ actor: winner, items: [bonus] }] })
+        if (!this.alive(token)) return
+      }
     }
 
     // 赢家拿到枪，由它决定枪口朝向：对手，或者自己
@@ -1247,6 +1265,21 @@ export class GameEngine {
     }
   }
 
+  /** 满点补给托盘特写：引擎等场景播完再进入持枪阶段；null = 直接继续 */
+  setGrantPresentationGate(gate: ((grant: ItemGrant) => Promise<void>) | null): void {
+    this.grantPresentationGate = gate
+  }
+
+  private async presentGrant(grant: ItemGrant): Promise<void> {
+    const gate = this.grantPresentationGate
+    if (!gate) return
+    try {
+      await gate(grant)
+    } catch {
+      // 场景演出异常不能把结算流程锁死
+    }
+  }
+
   /** 跳过处决悬念停顿，立即揭晓枪响结果；只在处决演出进行中有效 */
   skipExecution(): boolean {
     if (this.phase !== 'execution' || this.executionSkip === null) return false
@@ -1288,15 +1321,16 @@ export class GameEngine {
 
     const who = actorLabel(attacker.id)
     const victim = selfShot ? '自己' : actorLabel(target.id)
+    const readout = this.chamberReadout()
     if (chamber === 'live') {
       const tag = sawed ? '（锯短枪管 +1）' : ''
-      this.log(`${who}扣下扳机：实弹${tag}。${victim}承受 ${damage} 点伤害。`)
+      this.log(`${who}扣下扳机：实弹${tag}。${victim}承受 ${damage} 点伤害。${readout}`)
     } else if (selfShot) {
-      this.log(`${who}把枪口对准自己：空膛。本次开枪结束，没有拿到补给。`)
+      this.log(`${who}把枪口对准自己：空膛。本次开枪结束，没有拿到补给。${readout}`)
     } else if (transferBlocked) {
-      this.log(`${who}把枪口对准${victim}：空膛。手铐锁住对手的手，枪没有脱手。`)
+      this.log(`${who}把枪口对准${victim}：空膛。手铐锁住对手的手，枪没有脱手。${readout}`)
     } else {
-      this.log(`${who}把枪口对准${victim}：空膛。枪权转移给${actorLabel(target.id)}。`)
+      this.log(`${who}把枪口对准${victim}：空膛。枪权转移给${actorLabel(target.id)}。${readout}`)
     }
     this.dispatch({
       type: 'shot',
@@ -1382,9 +1416,12 @@ export class GameEngine {
   private async offerSupply(token: number): Promise<void> {
     await this.wait(SUPPLY_DELAY_MS)
     if (!this.alive(token) || this.phase !== 'levelClear') return
-    const options = this.rollSupplyOptions()
+    const nextIndex = this.levelIndex + 1
+    // 门前补给就是下一层的开局补给：摆几件就带几件，不再随机淘汰
+    const count = this.levelList[nextIndex]?.supply ?? 0
+    const options = count > 0 ? this.rollSupplyOptions(count) : []
     if (options.length === 0) {
-      void this.beginLevel(this.levelIndex + 1, token)
+      void this.beginLevel(nextIndex, token)
       return
     }
     const bossOptions = this.rollBossSupplyOptions(options.length)
@@ -1393,50 +1430,32 @@ export class GameEngine {
     this.bossSupplyOptions = bossOptions
     this.bossSupplyPick = null
     this.phase = 'supply'
-    this.log(
-      options.length >= 3
-        ? '门前的桌上摆着三件补给，随机留下一件。'
-        : `门前的桌上摆着 ${options.length} 件补给，随机留下一件。`,
-    )
+    this.log(`门前的桌上摆着 ${options.length} 件补给，全部带走。`)
     this.dispatch({ type: 'supplyOffer', options: [...options] })
     this.publish()
     await this.wait(SUPPLY_HOLD_MS)
     if (!this.alive(token) || this.phase !== 'supply') return
-    const picked = options[Math.floor(this.rng() * options.length)] ?? null
-    if (picked) {
-      this.supplyPick = picked
-      this.carryOver.push(picked)
-      this.log(`你带走了【${ITEM_CATALOG[picked].name}】，推开了下一道生锈的铁门。`)
-      this.dispatch({ type: 'supplyPick', actor: 'player', item: picked })
-      this.publish()
-      await this.wait(SUPPLY_PICK_BEAT_MS)
-      if (!this.alive(token)) return
-    }
+    this.carryOver.push(...options)
+    this.log(`你带走了${options.map((item) => `【${ITEM_CATALOG[item].name}】`).join('')}，推开了下一道生锈的铁门。`)
     this.supplyOptions = []
-    this.supplyPick = null
     if (bossOptions.length > 0) {
-      const bossPick = bossOptions[Math.floor(this.rng() * bossOptions.length)] ?? null
-      if (bossPick) {
-        this.bossSupplyPick = bossPick
-        this.carryOverBoss.push(bossPick)
-        this.phase = 'bossSupply'
-        this.dispatch({ type: 'bossSupply', pick: bossPick })
-        this.publish()
-        await this.wait(SUPPLY_PICK_BEAT_MS)
-        if (!this.alive(token)) return
-        this.log(`它把【${ITEM_CATALOG[bossPick].name}】收进斗篷，留给下一层。`)
-      }
+      this.phase = 'bossSupply'
+      this.dispatch({ type: 'bossSupply' })
+      this.publish()
+      await this.wait(SUPPLY_HOLD_MS)
+      if (!this.alive(token)) return
+      this.carryOverBoss.push(...bossOptions)
+      this.log(`它收走了${bossOptions.map((item) => `【${ITEM_CATALOG[item].name}】`).join('')}，留给下一层。`)
     }
     this.bossSupplyOptions = []
     this.bossSupplyPick = null
     this.generation += 1
     this.cancelTimers()
-    void this.beginLevel(this.levelIndex + 1, this.generation)
+    void this.beginLevel(nextIndex, this.generation)
   }
 
-  private rollSupplyOptions(): ItemId[] {
-    // 第 1 层只摆两件，之后三件；随机取一件
-    const count = this.levelIndex === 0 ? 2 : SUPPLY_OPTION_COUNT
+  /** 门前摆出的件数由下一层的开局补给数决定 */
+  private rollSupplyOptions(count: number): ItemId[] {
     return shuffle(this.unlockedItems(), this.rng).slice(0, count)
   }
 
@@ -1757,10 +1776,9 @@ export class GameEngine {
         // 退掉的就是被看穿/记住的那一发，读数必须一起失效
         this.clearReveals()
         this.dispatch({ type: 'chamberDiscarded', actor: actor.id, chamber: ejected })
-        const left = this.cylinder.remaining
         return {
           ok: true,
-          detail: `退出一发${ejected === 'live' ? '实弹' : '空膛'}，弹仓还剩 ${left} 发。`,
+          detail: `退出一发${ejected === 'live' ? '实弹' : '空膛'}，${this.chamberReadout(false)}。`,
         }
       }
       case 'iou': {
@@ -1947,18 +1965,32 @@ export class GameEngine {
     return this.cylinder.reload(total)
   }
 
+  /** 战报里的弹仓余量：数字部分由战报按 实=红 / 空=蓝 高亮 */
+  private chamberReadout(parenthesized = true): string {
+    const live = this.cylinder.liveRemaining
+    const blank = this.cylinder.blankRemaining
+    if (live + blank === 0) return parenthesized ? '（弹仓已空）' : '弹仓已空'
+    return parenthesized ? `（余 ${live} 实 ${blank} 空）` : `余 ${live} 实 ${blank} 空`
+  }
+
   private ensureCylinder(): void {
     if (this.cylinder.remaining > 0) return
     const chambers = this.reloadCylinder()
     this.clearReveals()
     const live = chambers.filter((chamber) => chamber === 'live').length
     const blank = chambers.filter((chamber) => chamber === 'blank').length
-    this.log(`弹仓打空，重新装填：${live} 实 ${blank} 空，顺序已打乱。`)
+    this.log(`弹仓打空，重新装填。装好了 ${live} 实 ${blank} 空，顺序已打乱。`)
     this.dispatch({ type: 'reload', live, blank })
     const supply = this.currentLevel().reloadSupply ?? 0
     if (supply > 0) {
-      this.giveSupply(this.player, supply)
-      this.giveSupply(this.boss, supply)
+      const mine = this.giveSupply(this.player, supply)
+      const theirs = this.giveSupply(this.boss, supply)
+      const grants = [
+        ...(mine.length > 0 ? [{ actor: 'player' as const, items: mine }] : []),
+        ...(theirs.length > 0 ? [{ actor: 'boss' as const, items: theirs }] : []),
+      ]
+      // 重装补给走左托盘弹现：场景排在子弹特写回桌面之后，发牌闸门会等它
+      if (grants.length > 0) this.dispatch({ type: 'itemsGranted', grant: { reason: 'reload', grants } })
     }
   }
 
@@ -2000,7 +2032,7 @@ export class GameEngine {
     return item
   }
 
-  private giveSupply(actor: ActorRuntime, count: number): void {
+  private giveSupply(actor: ActorRuntime, count: number): ItemId[] {
     const drawn: ItemId[] = []
     for (let i = 0; i < count; i += 1) {
       const item = this.giveOne(actor)
@@ -2015,6 +2047,7 @@ export class GameEngine {
     if (drawn.length < count) {
       this.log(`${actorLabel(actor.id)}的背包已满，剩下的补给留在桌上。`)
     }
+    return drawn
   }
 
   private clearReveals(): void {

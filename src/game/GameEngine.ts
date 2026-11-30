@@ -1321,15 +1321,16 @@ export class GameEngine {
 
     const who = actorLabel(attacker.id)
     const victim = selfShot ? '自己' : actorLabel(target.id)
+    const readout = this.chamberReadout()
     if (chamber === 'live') {
       const tag = sawed ? '（锯短枪管 +1）' : ''
-      this.log(`${who}扣下扳机：实弹${tag}。${victim}承受 ${damage} 点伤害。`)
+      this.log(`${who}扣下扳机：实弹${tag}。${victim}承受 ${damage} 点伤害。${readout}`)
     } else if (selfShot) {
-      this.log(`${who}把枪口对准自己：空膛。本次开枪结束，没有拿到补给。`)
+      this.log(`${who}把枪口对准自己：空膛。本次开枪结束，没有拿到补给。${readout}`)
     } else if (transferBlocked) {
-      this.log(`${who}把枪口对准${victim}：空膛。手铐锁住对手的手，枪没有脱手。`)
+      this.log(`${who}把枪口对准${victim}：空膛。手铐锁住对手的手，枪没有脱手。${readout}`)
     } else {
-      this.log(`${who}把枪口对准${victim}：空膛。枪权转移给${actorLabel(target.id)}。`)
+      this.log(`${who}把枪口对准${victim}：空膛。枪权转移给${actorLabel(target.id)}。${readout}`)
     }
     this.dispatch({
       type: 'shot',
@@ -1775,10 +1776,9 @@ export class GameEngine {
         // 退掉的就是被看穿/记住的那一发，读数必须一起失效
         this.clearReveals()
         this.dispatch({ type: 'chamberDiscarded', actor: actor.id, chamber: ejected })
-        const left = this.cylinder.remaining
         return {
           ok: true,
-          detail: `退出一发${ejected === 'live' ? '实弹' : '空膛'}，弹仓还剩 ${left} 发。`,
+          detail: `退出一发${ejected === 'live' ? '实弹' : '空膛'}，${this.chamberReadout(false)}。`,
         }
       }
       case 'iou': {
@@ -1965,14 +1965,21 @@ export class GameEngine {
     return this.cylinder.reload(total)
   }
 
+  /** 战报里的弹仓余量：数字部分由战报按 实=红 / 空=蓝 高亮 */
+  private chamberReadout(parenthesized = true): string {
+    const live = this.cylinder.liveRemaining
+    const blank = this.cylinder.blankRemaining
+    if (live + blank === 0) return parenthesized ? '（弹仓已空）' : '弹仓已空'
+    return parenthesized ? `（余 ${live} 实 ${blank} 空）` : `余 ${live} 实 ${blank} 空`
+  }
+
   private ensureCylinder(): void {
     if (this.cylinder.remaining > 0) return
     const chambers = this.reloadCylinder()
     this.clearReveals()
     const live = chambers.filter((chamber) => chamber === 'live').length
     const blank = chambers.filter((chamber) => chamber === 'blank').length
-    // 战报只报"重新装填"，不报实/空数量（弹仓读数属于 HUD 已删除的信息，装填演出本身可见）
-    this.log('弹仓打空，重新装填。顺序已打乱。')
+    this.log(`弹仓打空，重新装填。装好了 ${live} 实 ${blank} 空，顺序已打乱。`)
     this.dispatch({ type: 'reload', live, blank })
     const supply = this.currentLevel().reloadSupply ?? 0
     if (supply > 0) {

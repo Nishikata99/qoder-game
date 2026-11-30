@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { SoundEngine } from './audio/SoundEngine'
 import gameData from './data/game.json'
 import beatsData from './data/beats.json'
@@ -55,6 +55,25 @@ function clueLines(key: 'level1' | 'level3'): readonly ClueLine[] {
     durationMs: l.durationMs,
     channel: l.channel as DialogueChannel,
   }))
+}
+
+/** 战报里的弹仓余量：实弹数字红、空弹数字蓝；其余文字保持原样 */
+function renderLogLine(line: string): ReactNode {
+  const nodes: ReactNode[] = []
+  let last = 0
+  for (const match of line.matchAll(/(\d+)(\s*)(实|空)/g)) {
+    const index = match.index ?? 0
+    if (index > last) nodes.push(line.slice(last, index))
+    nodes.push(
+      <span key={`c${index}`} className={match[3] === '实' ? 'text-[#ff5a3c]' : 'text-[#4f9dff]'}>
+        {match[1]}
+      </span>,
+    )
+    nodes.push(`${match[2]}${match[3]}`)
+    last = index + match[0].length
+  }
+  if (last < line.length) nodes.push(line.slice(last))
+  return nodes.length > 0 ? nodes : line
 }
 
 const GUIDE_LINES = [
@@ -1480,7 +1499,7 @@ export default function App() {
                   key={index}
                   className="text-[12px] leading-relaxed text-bone-200/55 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]"
                 >
-                  {narrativeLog(line, snapshot.levelIndex)}
+                  {renderLogLine(narrativeLog(line, snapshot.levelIndex))}
                 </p>
               ))}
             </div>

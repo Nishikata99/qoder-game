@@ -8335,102 +8335,82 @@ export class SceneManager {
     ctx.lineWidth = 7
     ctx.stroke()
 
-    // 整行统一观感：数字与后缀用 Impact；暗牌「+ ?」用雅黑，按数字实测高度对齐（Impact 的 ? 是压缩怪形）
+    // 原版层次：大字总点数（Impact）+ 小字「+ ?」与目标后缀（雅黑），不做强行同字号。
+    // 只做贴圈适配：行宽/数字高度超出印刷圈时整体等比缩小，避免两位数再顶出去。
     const fontK = isPlayer ? 1 : 1.12
     const numText = String(info.total)
     const suffixText = `/${info.target}`
-    const qText = '+ ?'
-    const gap = info.hidden ? 14 : 0
-    const suffixGap = 8
-    const impactFont = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
-    const wordFont = (size: number) => `600 ${size}px "Microsoft YaHei", "Segoe UI", sans-serif`
-    const baseSize = Math.round(92 * fontK)
+    const gap = info.hidden ? 18 : 0
+    const suffixGap = 10
+    const numFontFor = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const smallFontFor = (size: number) => `600 ${size}px "Microsoft YaHei", "Segoe UI", sans-serif`
     spaced.letterSpacing = '0px'
-    const measure = (size: number) => {
-      ctx.font = impactFont(size)
+    const measure = (scale: number) => {
+      const numSize = Math.max(24, Math.round(132 * fontK * scale))
+      const smallSize = Math.max(14, Math.round(62 * fontK * scale))
+      ctx.font = numFontFor(numSize)
       const numBox = ctx.measureText(numText)
-      const suffixBox = ctx.measureText(suffixText)
       const numW = numBox.width
-      const suffixW = suffixBox.width
-      const digitH = numBox.actualBoundingBoxAscent + numBox.actualBoundingBoxDescent
-      const digitCenter = (numBox.actualBoundingBoxDescent - numBox.actualBoundingBoxAscent) / 2
-      let qW = 0
-      let qSize = 0
-      let qDy = 0
-      if (info.hidden) {
-        // 让雅黑「?」的字形高度等于数字高度，并把视觉中心对到数字中心
-        const probe = 100
-        ctx.font = wordFont(probe)
-        const probeBox = ctx.measureText('?')
-        const probeH = probeBox.actualBoundingBoxAscent + probeBox.actualBoundingBoxDescent
-        qSize = Math.max(16, Math.round((probe * digitH) / Math.max(1, probeH)))
-        ctx.font = wordFont(qSize)
-        const qBox = ctx.measureText(qText)
-        qW = qBox.width
-        const qCenter = (qBox.actualBoundingBoxDescent - qBox.actualBoundingBoxAscent) / 2
-        qDy = digitCenter - qCenter
-      }
+      const numH = numBox.actualBoundingBoxAscent + numBox.actualBoundingBoxDescent
+      ctx.font = smallFontFor(smallSize)
+      const qW = info.hidden ? ctx.measureText('+ ?').width : 0
+      const suffixW = ctx.measureText(suffixText).width
       return {
+        numSize,
+        smallSize,
         numW,
-        suffixW,
         qW,
-        qSize,
-        qDy,
+        suffixW,
+        numH,
         contentW: numW + gap + qW + suffixGap + suffixW,
-        ascent: Math.max(numBox.actualBoundingBoxAscent, suffixBox.actualBoundingBoxAscent),
-        descent: Math.max(numBox.actualBoundingBoxDescent, suffixBox.actualBoundingBoxDescent),
       }
     }
-    let fontSize = baseSize
-    let m = measure(fontSize)
-    // 三位数总点（含爆牌）超出圈内可用宽度时整行等比缩小，不让字压到印刷圈
+    let scale = 1
+    let m = measure(scale)
     const maxW = ring.rx * 2 - 36
-    if (m.contentW > maxW) {
-      fontSize = Math.max(40, Math.floor(fontSize * maxW / m.contentW))
-      m = measure(fontSize)
-    }
-    const { numW, qW, suffixW, contentW, ascent, descent, qSize, qDy } = m
+    const maxH = ring.ry * 2 - 14
+    if (m.contentW > maxW) scale *= maxW / m.contentW
+    if (m.numH > maxH) scale *= maxH / m.numH
+    if (scale < 1) m = measure(Math.max(0.55, scale))
+    if (m.contentW > maxW) m = measure(Math.max(0.4, scale * maxW / m.contentW))
+    const { numSize, smallSize, numW, qW, suffixW, contentW } = m
     const left = (w - contentW) / 2
     const numX = left + numW / 2
     const qX = left + numW + gap + qW / 2
     const suffixX = left + numW + gap + qW + suffixGap + suffixW / 2
-    // 整行以圈心为垂直中轴，数字/问号/后缀共用同一基线
-    const baseline = ring.cy + (ascent - descent) / 2
-    const outline = Math.max(5, Math.round(fontSize * 0.08))
 
-    ctx.font = impactFont(fontSize)
+    ctx.font = numFontFor(numSize)
     ctx.lineJoin = 'round'
-    ctx.strokeStyle = 'rgba(6,10,7,0.5)'
-    ctx.lineWidth = outline
-    ctx.strokeText(numText, numX, baseline)
+    ctx.strokeStyle = 'rgba(6,10,7,0.55)'
+    ctx.lineWidth = Math.max(5, Math.round(11 * Math.min(1, numSize / (132 * fontK))))
+    ctx.strokeText(numText, numX, 100)
     ctx.shadowColor = 'rgba(0,0,0,0.65)'
-    ctx.shadowBlur = 12
-    ctx.shadowOffsetY = 5
+    ctx.shadowBlur = 14
+    ctx.shadowOffsetY = 6
     ctx.fillStyle = ink
-    ctx.fillText(numText, numX, baseline)
+    ctx.fillText(numText, numX, 100)
     ctx.shadowColor = 'transparent'
     ctx.shadowBlur = 0
     ctx.shadowOffsetY = 0
+    ctx.font = smallFontFor(smallSize)
     ctx.strokeStyle = 'rgba(6,10,7,0.45)'
-    ctx.lineWidth = outline
+    ctx.lineWidth = Math.max(4, Math.round(6 * Math.min(1, smallSize / (62 * fontK))))
     if (info.hidden) {
-      ctx.font = wordFont(qSize)
-      ctx.strokeText(qText, qX, baseline + qDy)
+      ctx.strokeText('+ ?', qX, 110)
       ctx.fillStyle = dim
-      ctx.fillText(qText, qX, baseline + qDy)
-      ctx.font = impactFont(fontSize)
+      ctx.fillText('+ ?', qX, 110)
     }
-    ctx.strokeText(suffixText, suffixX, baseline)
+    ctx.strokeText(suffixText, suffixX, 110)
     ctx.fillStyle = dim
-    ctx.fillText(suffixText, suffixX, baseline)
+    ctx.fillText(suffixText, suffixX, 110)
 
     // 爆牌：数字上一道划叉，不用读字也能认出
     if (info.busted) {
       ctx.strokeStyle = isPlayer ? 'rgba(244,230,192,0.7)' : 'rgba(255,96,64,0.85)'
       ctx.lineWidth = 8
       ctx.beginPath()
-      ctx.moveTo(left - 14, baseline + descent + 6)
-      ctx.lineTo(left + contentW + 14, baseline - ascent - 6)
+      ctx.moveTo(left - 16, 138)
+      ctx.lineTo(left + contentW + 16, 62)
       ctx.stroke()
     }
 

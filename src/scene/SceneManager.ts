@@ -269,6 +269,7 @@ interface ScorePlate {
   readonly ctx: CanvasRenderingContext2D
   readonly texture: THREE.CanvasTexture
   readonly mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>
+  readonly baseScale: THREE.Vector2
   key: string
 }
 
@@ -386,13 +387,21 @@ const SCORE_PLATE_H = 0.46
 const SCORE_PLATE_POS: Readonly<Record<ActorId, THREE.Vector2>> = {
   // 玩家贴片比 Boss 侧略靠桌心：近侧按键帽在透视里会盖住下缘
   player: new THREE.Vector2(0, 1.3),
-  boss: new THREE.Vector2(0, -1.62),
+  // Boss 侧右邻道具格第 5 格，右移会压到格框，整体往左让 20cm
+  boss: new THREE.Vector2(-0.21, -1.545),
 }
 /** Boss 侧离镜头远、视角更斜，贴片按比例放大才能与玩家侧同样好读 */
 const SCORE_PLATE_SCALE: Readonly<Record<ActorId, number>> = { player: 1, boss: 1.55 }
+/** 纵深缩放：Boss 贴片压扁纵深，把圈顶从对沿键帽底下抽回来，近侧又不压到暗牌 */
+const SCORE_PLATE_DEPTH: Readonly<Record<ActorId, number>> = { player: 1, boss: 1.5 }
 /** 对面贴片立起一点正对镜头，否则远侧透视会把字压扁；0 = 平贴台呢。
- * 倾角不能太大：立牌太高会把对沿那组镜像按键整个挡住。 */
-const SCORE_PLATE_TILT: Readonly<Record<ActorId, number>> = { player: 0, boss: 0.28 }
+ * 倾角两头都有限制：太大立牌会挡对沿按键、椭圆顶越过桌沿围栏；太小字被压扁。 */
+const SCORE_PLATE_TILT: Readonly<Record<ActorId, number>> = { player: 0, boss: 0.12 }
+/** 椭圆印刷圈的贴图参数：Boss 侧圈更扁、横向收窄，圈顶避开键帽、圈右避开道具格 */
+const SCORE_RING: Readonly<Record<ActorId, { cy: number; rx: number; ry: number }>> = {
+  player: { cy: 96, rx: 238, ry: 76 },
+  boss: { cy: 92, rx: 212, ry: 60 },
+}
 /** 游戏主镜头机位，用于让 Boss 贴片转向观众 */
 const SCORE_PLATE_VIEW = TABLE_VIEW_POSITION.clone()
 
@@ -8046,18 +8055,19 @@ export class SceneManager {
       })
       const mesh = new THREE.Mesh(geometry, material)
       const scale = SCORE_PLATE_SCALE[actor]
+      const depth = SCORE_PLATE_DEPTH[actor]
       const tilt = SCORE_PLATE_TILT[actor]
       const pos = SCORE_PLATE_POS[actor]
       mesh.rotation.order = 'YXZ'
       // 立起的贴片绕中心翻转：抬高半个贴片高度，让贴近镜头的一边仍贴着台呢
       const yaw = tilt > 0 ? Math.atan2(-pos.x, SCORE_PLATE_VIEW.z - pos.y) : 0
       mesh.rotation.set(-Math.PI / 2 + tilt, yaw, 0)
-      const lift = tilt > 0 ? Math.sin(tilt) * (SCORE_PLATE_H * scale) / 2 + 0.03 : 0
+      const lift = tilt > 0 ? Math.sin(tilt) * (SCORE_PLATE_H * depth) / 2 + 0.03 : 0
       mesh.position.set(pos.x, SCORE_PLATE_Y + lift, pos.y)
-      mesh.scale.setScalar(scale)
+      mesh.scale.set(scale, depth, 1)
       mesh.renderOrder = 4
       this.scene.add(mesh)
-      this.scorePlates.set(actor, { ctx, texture, mesh, key: 'empty' })
+      this.scorePlates.set(actor, { ctx, texture, mesh, baseScale: new THREE.Vector2(scale, depth), key: 'empty' })
     }
   }
 
@@ -8088,11 +8098,14 @@ export class SceneManager {
       })
       if (!dealt) continue
       const mesh = plate.mesh
-      const base = SCORE_PLATE_SCALE[actor]
+      const base = plate.baseScale
       this.tween({
         duration: 0.45,
-        onUpdate: (t) => mesh.scale.setScalar(base * (1 + Math.sin(t * Math.PI) * 0.05)),
-        onComplete: () => mesh.scale.setScalar(base),
+        onUpdate: (t) => {
+          const k = 1 + Math.sin(t * Math.PI) * 0.05
+          mesh.scale.set(base.x * k, base.y * k, 1)
+        },
+        onComplete: () => mesh.scale.set(base.x, base.y, 1),
       })
     }
   }
@@ -8141,8 +8154,9 @@ export class SceneManager {
     ctx.fillRect(0, 0, w, h)
 
     // 一圈椭圆印刷线，像台呢自带的标记，也让点数更容易被眼睛抓到
+    const ring = SCORE_RING[actor]
     ctx.beginPath()
-    ctx.ellipse(w / 2, 96, 238, 76, 0, 0, Math.PI * 2)
+    ctx.ellipse(w / 2, ring.cy, ring.rx, ring.ry, 0, 0, Math.PI * 2)
     ctx.strokeStyle = info.busted
       ? isPlayer
         ? 'rgba(154,135,103,0.22)'
@@ -8153,11 +8167,12 @@ export class SceneManager {
     ctx.lineWidth = 7
     ctx.stroke()
 
-    // 主数字 + Boss 暗牌「+ ?」+ 动态目标后缀
+    // 主数字 + Boss 暗牌「+ ?」+ 动态目标后缀（Boss 侧压平纵深后按比例放大字号找回字高）
+    const fontK = isPlayer ? 1 : 1.12
     const numText = String(info.total)
     const suffixText = `/${info.target}`
-    const numFont = '700 132px Impact, "Arial Black", "Microsoft YaHei", sans-serif'
-    const smallFont = '600 62px "Microsoft YaHei", sans-serif'
+    const numFont = `700 ${Math.round(132 * fontK)}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const smallFont = `600 ${Math.round(62 * fontK)}px "Microsoft YaHei", sans-serif`
     spaced.letterSpacing = '0px'
     ctx.font = numFont
     const numW = ctx.measureText(numText).width

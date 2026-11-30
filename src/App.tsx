@@ -1068,10 +1068,12 @@ export default function App() {
   // 2D 过场（关卡间/结局）与叙事导演层都会占满画面，HUD 与各种提示要一起让位
   const narrativeActive = narrative !== null || cutscene !== null
 
-  // 覆盖层期间挂起弹盘特写，覆盖层结束后补播，避免新层开场特写被 2D 过场盖掉
+  // 覆盖层与线索对白期间挂起弹盘特写，结束后补播：否则特写会把刚开播的台词（Boss 句锚在人物身上）吞掉。
+  // pendingClueRef 也计入：入场结束那一帧对白还没落地，不能在这几毫秒里把 hold 放开
+  const overlayHeld = narrativeActive || clueLine !== null || pendingClueRef.current !== null
   useEffect(() => {
-    sceneRef.current?.setOverlayHold(narrativeActive)
-  }, [narrativeActive])
+    sceneRef.current?.setOverlayHold(overlayHeld)
+  }, [overlayHeld])
 
   // DEV 专用验证口：生产构建被 import.meta.env.DEV 摇掉，不随游戏发布
   if (import.meta.env.DEV) {

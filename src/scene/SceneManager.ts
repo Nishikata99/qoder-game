@@ -8167,58 +8167,78 @@ export class SceneManager {
     ctx.lineWidth = 7
     ctx.stroke()
 
-    // 主数字 + Boss 暗牌「+ ?」+ 动态目标后缀（Boss 侧压平纵深后按比例放大字号找回字高）
+    // 整行统一字号与基线：总点数、暗牌「+ ?」、目标后缀同高同大（Boss 侧按纵深补偿放大）
     const fontK = isPlayer ? 1 : 1.12
     const numText = String(info.total)
     const suffixText = `/${info.target}`
-    const numFont = `700 ${Math.round(132 * fontK)}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
-    const smallFont = `600 ${Math.round(62 * fontK)}px "Microsoft YaHei", sans-serif`
+    const gap = info.hidden ? 14 : 0
+    const suffixGap = 8
+    const fontFor = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const baseSize = Math.round(92 * fontK)
     spaced.letterSpacing = '0px'
-    ctx.font = numFont
-    const numW = ctx.measureText(numText).width
-    ctx.font = smallFont
-    const qW = info.hidden ? ctx.measureText('+ ?').width : 0
-    const suffixW = ctx.measureText(suffixText).width
-    const gap = info.hidden ? 18 : 0
-    const suffixGap = 10
-    const contentW = numW + gap + qW + suffixGap + suffixW
+    const measure = (size: number) => {
+      ctx.font = fontFor(size)
+      const numW = ctx.measureText(numText).width
+      const qW = info.hidden ? ctx.measureText('+ ?').width : 0
+      const suffixW = ctx.measureText(suffixText).width
+      const lineBox = ctx.measureText(numText + '+ ?' + suffixText)
+      return {
+        numW,
+        qW,
+        suffixW,
+        contentW: numW + gap + qW + suffixGap + suffixW,
+        ascent: lineBox.actualBoundingBoxAscent,
+        descent: lineBox.actualBoundingBoxDescent,
+      }
+    }
+    let fontSize = baseSize
+    let m = measure(fontSize)
+    // 三位数总点（含爆牌）超出圈内可用宽度时整行等比缩小，不让字压到印刷圈
+    const maxW = ring.rx * 2 - 36
+    if (m.contentW > maxW) {
+      fontSize = Math.max(40, Math.floor(fontSize * maxW / m.contentW))
+      m = measure(fontSize)
+    }
+    const { numW, qW, suffixW, contentW, ascent, descent } = m
     const left = (w - contentW) / 2
     const numX = left + numW / 2
     const qX = left + numW + gap + qW / 2
     const suffixX = left + numW + gap + qW + suffixGap + suffixW / 2
+    // 整行以圈心为垂直中轴，数字/问号/后缀共用同一基线
+    const baseline = ring.cy + (ascent - descent) / 2
+    const outline = Math.max(5, Math.round(fontSize * 0.08))
 
-    ctx.font = numFont
+    ctx.font = fontFor(fontSize)
     ctx.lineJoin = 'round'
-    ctx.strokeStyle = 'rgba(6,10,7,0.55)'
-    ctx.lineWidth = 11
-    ctx.strokeText(numText, numX, 100)
+    ctx.strokeStyle = 'rgba(6,10,7,0.5)'
+    ctx.lineWidth = outline
+    ctx.strokeText(numText, numX, baseline)
     ctx.shadowColor = 'rgba(0,0,0,0.65)'
-    ctx.shadowBlur = 14
-    ctx.shadowOffsetY = 6
+    ctx.shadowBlur = 12
+    ctx.shadowOffsetY = 5
     ctx.fillStyle = ink
-    ctx.fillText(numText, numX, 100)
-    ctx.font = smallFont
-    ctx.strokeStyle = 'rgba(6,10,7,0.45)'
-    ctx.lineWidth = 6
-    if (info.hidden) {
-      ctx.strokeText('+ ?', qX, 110)
-      ctx.fillStyle = dim
-      ctx.fillText('+ ?', qX, 110)
-    }
-    ctx.strokeText(suffixText, suffixX, 110)
-    ctx.fillStyle = dim
-    ctx.fillText(suffixText, suffixX, 110)
+    ctx.fillText(numText, numX, baseline)
     ctx.shadowColor = 'transparent'
     ctx.shadowBlur = 0
     ctx.shadowOffsetY = 0
+    ctx.strokeStyle = 'rgba(6,10,7,0.45)'
+    ctx.lineWidth = outline
+    if (info.hidden) {
+      ctx.strokeText('+ ?', qX, baseline)
+      ctx.fillStyle = dim
+      ctx.fillText('+ ?', qX, baseline)
+    }
+    ctx.strokeText(suffixText, suffixX, baseline)
+    ctx.fillStyle = dim
+    ctx.fillText(suffixText, suffixX, baseline)
 
     // 爆牌：数字上一道划叉，不用读字也能认出
     if (info.busted) {
       ctx.strokeStyle = isPlayer ? 'rgba(244,230,192,0.7)' : 'rgba(255,96,64,0.85)'
       ctx.lineWidth = 8
       ctx.beginPath()
-      ctx.moveTo(left - 16, 138)
-      ctx.lineTo(left + contentW + 16, 62)
+      ctx.moveTo(left - 14, baseline + descent + 6)
+      ctx.lineTo(left + contentW + 14, baseline - ascent - 6)
       ctx.stroke()
     }
 

@@ -342,6 +342,8 @@ export default function App() {
   const guideRef = useRef<HTMLDivElement | null>(null)
   const logRef = useRef<HTMLDivElement | null>(null)
   const pendingIntroRef = useRef(false)
+  /** 右门续档：等场景就绪、事件订阅挂好后再开局，否则 reload（装填特写）会丢 */
+  const pendingResumeRef = useRef<{ levelIndex: number; carryOver: readonly ItemId[] } | null>(null)
   const devEPresses = useRef<number[]>([])
   const narrativeRef = useRef<NarrativeVisual | null>(null)
   const sceneRef = useRef<SceneManager | null>(null)
@@ -890,8 +892,8 @@ export default function App() {
     setWakeBlur((n) => n + 1)
     blurTimer.current = window.setTimeout(() => setVisionBlur(0), 1500)
     wakeBlurTimer.current = window.setTimeout(() => setWakeBlur(0), 2150)
+    pendingResumeRef.current = { levelIndex: checkpoint.levelIndex, carryOver: checkpoint.carryOver }
     setCorridorState('done')
-    game.startAtLevel(checkpoint.levelIndex, checkpoint.carryOver)
   }
 
   /** 左门新开一局：旧存档立即作废，避免重载后还能从右门续旧进度 */
@@ -1228,6 +1230,19 @@ export default function App() {
               if (pendingIntroRef.current && corridorState === 'done') {
                 pendingIntroRef.current = false
                 beginNarrative('intro')
+                return
+              }
+              // 续档：延到下一个宏任务再开局——GameCanvas 的事件订阅 effect 在这之后才挂好，
+              // 同帧开局会让 beginLevel 同步发出的 reload（装填特写）落空
+              if (pendingResumeRef.current) {
+                const resume = pendingResumeRef.current
+                // 不在就绪回调里立刻清引用：开发模式 StrictMode 会先建/拆一个场景，
+                // 只有真正落到当前场景的那次延时开局才消费它
+                window.setTimeout(() => {
+                  if (sceneRef.current !== scene || !pendingResumeRef.current) return
+                  pendingResumeRef.current = null
+                  game.startAtLevel(resume.levelIndex, resume.carryOver)
+                }, 0)
                 return
               }
               // 开发模式 StrictMode 会重建 SceneManager；导演层必须改绑新场景，

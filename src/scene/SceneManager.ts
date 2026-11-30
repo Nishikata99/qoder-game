@@ -23,7 +23,7 @@ import {
 import { TextureFactory } from './TextureFactory'
 import { ItemActions, type ItemActionCue, type ItemActionStatus } from './ItemActions'
 import { itemActionCamera, BLOOD_ANTE_SLOT } from './itemActionConfig'
-import type { GameEvent } from '../game/GameEngine'
+import type { GameEvent, ItemGrant } from '../game/GameEngine'
 import { BOSS_POSE_PROFILES, BossPoseController, shouldRespawnBossPose, type BossPoseState } from './BossPose'
 
 export interface ItemHoverPayload {
@@ -175,7 +175,7 @@ interface ItemEntry {
   materials: THREE.MeshStandardMaterial[]
 }
 
-type SupplyTrayState = 'closed' | 'opening' | 'open' | 'picking' | 'picked' | 'closing'
+type SupplyTrayState = 'closed' | 'opening' | 'open' | 'picking' | 'picked' | 'closing' | 'granting'
 
 /** 一块补给托盘：升降组载着候选格和道具一起沉下去/升起来 */
 interface SupplyTrayView {
@@ -1082,6 +1082,9 @@ export class SceneManager {
   private levelLookIndex = 0
   private currentLevelIndex = 0
   private lastSnapshot: GameSnapshot | null = null
+  /** 发放演出进行中：发牌闸门要等它播完；对应道具暂不进道具栏，避免托盘与格子同屏重复 */
+  private grantPresentationBusy = false
+  private grantHide: Partial<Record<ActorId, number>> = {}
   /** 玩家持枪选目标时，桌面拾取改为「先点枪，再点双方血袋架」 */
   private targetPickActive = false
   /** 窃贼手套选目标中：只允许悬停/点击对手道具，点回自己的手套取消 */
@@ -3621,6 +3624,7 @@ export class SceneManager {
           this.shot === 'table' &&
           this.cameraBlend >= 1 &&
           !this.isBloodCloseupActive() &&
+          !this.grantPresentationBusy &&
           (!this.bossPlanted || this.bossPose.state() === 'idle')
         // 兜底 8 秒：任何异常都不能把发牌锁死
         if (settled || performance.now() - startedAt > 8000) {
@@ -6382,7 +6386,10 @@ export class SceneManager {
 
   private syncItems(snapshot: GameSnapshot): void {
     for (const actor of ['player', 'boss'] as const) {
-      const list = actor === 'player' ? snapshot.player.items : snapshot.boss.items
+      const all = actor === 'player' ? snapshot.player.items : snapshot.boss.items
+      // 正在托盘里"弹现"的几件先不进格子，演出结束再落格，避免同件道具两处同屏
+      const hiddenCount = this.grantHide[actor] ?? 0
+      const list = hiddenCount > 0 ? all.slice(0, Math.max(0, all.length - hiddenCount)) : all
       const wanted = new Map<string, { item: ItemId; index: number }>()
       list.forEach((item, index) => {
         wanted.set(`${actor}-${item}-${index}`, { item, index })
@@ -6944,7 +6951,7 @@ export class SceneManager {
     }
   }
 
-  /** 由快照驱动：两边托盘同节奏——候选升起、随机留下的那件随托盘升回 */
+  /** 由快照驱动：门前补给整盘升起、停留后连盘沉下带走（玩家与 Boss 同一套） */
   private syncSupply(snapshot: GameSnapshot): void {
     const trays = this.supplyTrays
     if (!trays) return
@@ -6970,6 +6977,8 @@ export class SceneManager {
     options: readonly ItemId[],
     pick: ItemId | null,
   ): void {
+    // 发放演出自己管托盘，快照驱动的开合先让位
+    if (tray.state === 'granting') return
     if (!this.supplyRevealAllowed) {
       this.closeSupplyTray(tray)
       return
@@ -7152,6 +7161,165 @@ export class SceneManager {
           },
         })
       },
+    })
+  }
+
+  /** 平局/重装/满点补给：复用左托盘整盘升起，道具随盘现身，停留后连盘沉下发放 */
+  playItemGrant(grant: ItemGrant): Promise<void> {
+    if (this.disposed) return Promise.resolve()
+    this.grantPresentationBusy = true
+    // 立刻遮住这几件：引擎先入包再发事件，不先藏就会同屏出现在托盘和道具栏
+    for (const entry of grant.grants) {
+      if (entry.items.length > 0) this.grantHide[entry.actor] = entry.items.length
+    }
+    if (this.lastSnapshot) this.syncItems(this.lastSnapshot)
+    return this.runItemGrant(grant)
+      .catch(() => undefined)
+      .finally(() => {
+        this.grantPresentationBusy = false
+        if (this.lastSnapshot && !this.disposed) this.syncItems(this.lastSnapshot)
+      })
+  }
+
+  private async runItemGrant(grant: ItemGrant): Promise<void> {
+    const trays = this.supplyTrays
+    if (!trays) return
+    // 重装补给排在右侧子弹特写之后：这次重装一定伴随装填特写，等它开过并收镜再弹
+    if (grant.reason === 'reload') {
+      const startedAt = performance.now()
+      let sawBulletTray = false
+      while (!this.disposed && performance.now() - startedAt < 12000) {
+        if (this.bulletTray?.active) sawBulletTray = true
+        if (
+          sawBulletTray &&
+          !this.bulletTray?.active &&
+          !this.isBloodCloseupActive() &&
+          this.shot === 'table'
+        ) {
+          break
+        }
+        await this.waitMs(120)
+      }
+      if (this.disposed) return
+    }
+    const actor = grant.grants[0]?.actor
+    const cutShot = grant.reason === 'perfect' && actor ? (actor === 'player' ? 'supply' : 'supplyBoss') : null
+    if (cutShot) this.setShot(cutShot, 0.9)
+    const tasks: Promise<void>[] = []
+    for (const entry of grant.grants) {
+      if (entry.items.length === 0) continue
+      const tray = trays[entry.actor]
+      if (!tray) continue
+      tasks.push(this.playTrayGrant(tray, entry.items))
+    }
+    await Promise.all(tasks)
+    for (const entry of grant.grants) delete this.grantHide[entry.actor]
+    if (cutShot && this.shot === cutShot) this.resetShot(0.8)
+  }
+
+  private waitMs(ms: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, ms))
+  }
+
+  private playTrayGrant(tray: SupplyTrayView, items: readonly ItemId[]): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      // 兜底：场景销毁或演出被打断时也不能把引擎锁死
+      window.setTimeout(finish, 8000)
+      tray.generation += 1
+      const generation = tray.generation
+      tray.state = 'granting'
+      tray.order = [...items]
+      tray.picked = null
+      tray.pendingPick = null
+      tray.riseCued = false
+      this.clearTrayItems(tray)
+      tray.slots.visible = true
+      this.layoutSupplySlots(tray, items.length)
+      const down = -SUPPLY_TRAY.travel
+      const from = tray.lift.position.y
+      const light = tray.light
+      const hide = this.reducedMotion ? 0.12 : 0.3
+      const rise = this.reducedMotion ? 0.3 : 0.55
+      const hold = this.reducedMotion ? 450 : 900
+      const sink = this.reducedMotion ? 0.3 : 0.5
+      const settle = this.reducedMotion ? 0.2 : 0.4
+      this.tween({
+        duration: hide,
+        onUpdate: (t) => {
+          if (generation !== tray.generation) return
+          tray.lift.position.y = from + (down - from) * easeInOutCubic(t)
+        },
+        onComplete: () => {
+          if (generation !== tray.generation) {
+            finish()
+            return
+          }
+          for (const [index, item] of items.entries()) this.spawnSupplyItem(tray, item, index, items.length)
+          this.cueSupplyTrayRise(tray)
+          this.tween({
+            duration: rise,
+            delay: 0.06,
+            onUpdate: (t) => {
+              if (generation !== tray.generation) return
+              const eased = easeOutCubic(t)
+              tray.lift.position.y = down + (0 - down) * eased
+              light.intensity = (tray.actor === 'player' ? 1.25 : 1.0) * eased
+            },
+            onComplete: () => {
+              if (generation !== tray.generation) {
+                finish()
+                return
+              }
+              window.setTimeout(() => {
+                if (generation !== tray.generation) {
+                  finish()
+                  return
+                }
+                this.tween({
+                  duration: sink,
+                  onUpdate: (t) => {
+                    if (generation !== tray.generation) return
+                    tray.lift.position.y = 0 + (down - 0) * easeInOutCubic(t)
+                  },
+                  onComplete: () => {
+                    if (generation !== tray.generation) {
+                      finish()
+                      return
+                    }
+                    this.clearTrayItems(tray)
+                    tray.slots.visible = false
+                    this.tween({
+                      duration: settle,
+                      delay: 0.05,
+                      onUpdate: (t) => {
+                        if (generation !== tray.generation) return
+                        const eased = easeOutCubic(t)
+                        tray.lift.position.y = down + (0 - down) * eased
+                        light.intensity = (tray.actor === 'player' ? 1.25 : 1.0) * (1 - eased)
+                      },
+                      onComplete: () => {
+                        if (generation !== tray.generation) {
+                          finish()
+                          return
+                        }
+                        tray.state = 'closed'
+                        tray.order = []
+                        finish()
+                      },
+                    })
+                  },
+                })
+              }, hold)
+            },
+          })
+        },
+      })
     })
   }
 

@@ -104,9 +104,11 @@ export function GameCanvas({
     // 发牌闸门：等枪放平、镜头回位后再让引擎进入下一回合
     engine.setPresentationGate(() => manager.whenReadyForDeal())
     engine.setItemPresentationGate(() => manager.whenItemReady())
+    engine.setGrantPresentationGate((grant) => manager.playItemGrant(grant))
     readyRef.current?.(manager)
 
     return () => {
+      engine.setGrantPresentationGate(null)
       engine.setItemPresentationGate(null)
       engine.setPresentationGate(null)
       manager?.dispose()
@@ -204,6 +206,10 @@ export function GameCanvas({
       case 'bossSupply':
         // 玩家选完，镜头切到左后侧的 Boss 托盘看它挑
         scene.setShot('supplyBoss', 1.0)
+        break
+      case 'itemsGranted':
+        // 重装补给：左托盘弹现排在子弹特写之后，发牌闸门会等演出结束
+        void scene.playItemGrant(event.grant)
         break
       case 'gameOver':
         scene.setResolutionShot(event.winner === 'boss' ? 'death' : 'victory', 1.6)

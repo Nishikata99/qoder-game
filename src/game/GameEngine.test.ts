@@ -882,13 +882,12 @@ describe('层间补给', () => {
     { id: 2, name: '收账人', title: '账房', hp: 6, playerHp: 7, supply: 0, personality: 'gambler' },
   ]
 
-  it('第 1 层两件候选，第 2 层三件候选', async () => {
+  it('门前摆几件由调用方按下一层开局数决定', async () => {
     const { engine, probe } = newEngine({ levels })
     await toPlayerTurn(engine)
-    probe.levelIndex = 0
-    expect(probe.rollSupplyOptions()).toHaveLength(2)
-    probe.levelIndex = 1
-    expect(probe.rollSupplyOptions()).toHaveLength(3)
+    expect(probe.rollSupplyOptions(1)).toHaveLength(1)
+    expect(probe.rollSupplyOptions(2)).toHaveLength(2)
+    expect(probe.rollSupplyOptions(3)).toHaveLength(3)
   })
 
   it('补给只来自剩余 8 件道具', () => {
@@ -903,13 +902,13 @@ describe('层间补给', () => {
     expect(LEVELS.map((level) => level.reloadSupply)).toEqual([1, 2, 4])
   })
 
-  it('从走廊续档进入某层时，玩家也照常拿到开局补给', () => {
+  it('从走廊续档进入某层时，只恢复检查点里的门前补给', () => {
     const { engine, probe } = newEngine({ levels: [
       { id: 1, name: '看门人', title: '门厅', hp: 6, playerHp: 7, supply: 2, personality: 'cautious' },
     ] })
-    engine.startAtLevel(0)
-    expect(probe.player.items).toHaveLength(2)
-    expect(probe.boss.items).toHaveLength(2)
+    engine.startAtLevel(0, ['saw'])
+    expect(probe.player.items).toEqual(['saw'])
+    expect(probe.boss.items).toHaveLength(0)
   })
 
   it('弹仓打空重装时双方各发一件补给', async () => {
@@ -923,10 +922,39 @@ describe('层间补给', () => {
     expect(engine.getSnapshot().log.join(' ')).toContain('弹仓打空')
   })
 
-  it('清层补给自动抽取：先玩家后 Boss，各带一件进下一层', async () => {
+  it('平局发放走场景闸门：双方各弹一件', async () => {
+    const { engine, probe } = newEngine()
+    await toPlayerTurn(engine)
+    setTargeting(probe, [10, 5], [10, 5], 'blank')
+    const grants: any[] = []
+    engine.setGrantPresentationGate(async (grant) => {
+      grants.push(grant)
+    })
+    probe.phase = 'resolving'
+    void probe.settleRound(probe.generation)
+    await settleUntil(() => grants.length > 0)
+    expect(grants[0].reason).toBe('tie')
+    expect(grants[0].grants.map((entry: any) => entry.actor).sort()).toEqual(['boss', 'player'])
+  })
+
+  it('重装补给抛出 itemsGranted 事件，双方各一批', async () => {
+    const { engine, probe } = newEngine()
+    await toPlayerTurn(engine)
+    const events: any[] = []
+    engine.subscribe((event) => {
+      if (event.type === 'itemsGranted') events.push(event)
+    })
+    setTargeting(probe, [10, 9], [10, 5], 'blank')
+    engine.chooseTarget('player')
+    await settleUntil(() => events.length > 0)
+    expect(events[0].grant.reason).toBe('reload')
+    expect(events[0].grant.grants).toHaveLength(2)
+  })
+
+  it('门前补给=下一层开局补给：按下一层数量全部带走，不再随机淘汰', async () => {
     const { engine, probe } = newEngine({ levels: [
       { id: 1, name: '看门人', title: '门厅', hp: 6, playerHp: 7, supply: 0, reloadSupply: 0, personality: 'cautious' },
-      { id: 2, name: '收账人', title: '账房', hp: 6, playerHp: 7, supply: 0, reloadSupply: 0, personality: 'gambler' },
+      { id: 2, name: '收账人', title: '账房', hp: 6, playerHp: 7, supply: 2, reloadSupply: 0, personality: 'gambler' },
     ] })
     await toPlayerTurn(engine)
     probe.boss.hp = 0
@@ -934,20 +962,21 @@ describe('层间补给', () => {
     probe.resolveDeaths()
     expect(engine.getSnapshot().phase).toBe('levelClear')
 
-    await vi.advanceTimersByTimeAsync(2600 + 3200 + 100)
+    await vi.advanceTimersByTimeAsync(2600 + 100)
     const offer = engine.getSnapshot()
     expect(offer.phase).toBe('supply')
     expect(offer.supplyOptions).toHaveLength(2)
-    expect(offer.supplyPick).not.toBeNull()
-    expect(offer.supplyOptions).toContain(offer.supplyPick)
+    expect(offer.supplyPick).toBeNull()
+    expect(offer.bossSupplyOptions).toHaveLength(2)
+    const doorItems = [...offer.supplyOptions]
 
-    await vi.advanceTimersByTimeAsync(3000 + 100)
+    await vi.advanceTimersByTimeAsync(3200 + 100)
     expect(engine.getSnapshot().phase).toBe('bossSupply')
-    expect(engine.getSnapshot().bossSupplyPick).not.toBeNull()
+    expect(engine.getSnapshot().bossSupplyPick).toBeNull()
 
-    await vi.advanceTimersByTimeAsync(3000 + 100)
+    await vi.advanceTimersByTimeAsync(3200 + 100)
     expect(engine.getSnapshot().levelIndex).toBe(1)
-    expect(engine.getSnapshot().player.items).toHaveLength(1)
-    expect(engine.getSnapshot().boss.items).toHaveLength(1)
+    expect(engine.getSnapshot().player.items).toEqual(doorItems)
+    expect(engine.getSnapshot().boss.items).toHaveLength(2)
   })
 })

@@ -60,7 +60,7 @@ function clueLines(key: 'level1' | 'level3'): readonly ClueLine[] {
 const GUIDE_LINES = [
   '比 21 点：要牌或停牌；赢下这轮，枪就归你。牌库只有 1–11 共 11 张，没有 J/Q/K。',
   '枪口由你定：射它，或射自己。对自己开空膛不拿道具，直接结束这次开枪。',
-  '三层赎契：每层血袋重置；清层后从门前补给里随机收下一件，自动进门。',
+  '三层赎契：每层血袋重置；清层后门前摆出的补给全部带走，自动进门。',
 ] as const
 
 const NARRATIVE_SEEN: Readonly<Record<NarrativeMode, string>> = {
@@ -1402,7 +1402,7 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Supply beat: 候选升上桌后随机留下一件，不再需要玩家点击。 */}
+      {/* Supply beat: 门前补给全部带走，不需要玩家点击。 */}
       {phase === 'supply' && snapshot ? (
         <div className="pointer-events-none absolute inset-x-0 top-[8%] z-30 flex justify-center px-4">
           <div className="flex flex-col items-center gap-1.5 border border-rust-500/30 bg-abyss-900/80 px-8 py-3 text-center shadow-lg shadow-black/60 backdrop-blur-sm">
@@ -1410,40 +1410,33 @@ export default function App() {
               <span className="text-[9px] tracking-[0.45em] text-rust-400/75 uppercase">before the next door</span>
               <span className="font-display text-lg text-bone-200">门前的补给</span>
               <span className="text-[11px] tracking-[0.1em] text-rust-300/75">
-                {snapshot.paused ? '已暂停' : snapshot.supplyPick ? '已替你留下一件' : '随机留下一件'}
+                {snapshot.paused ? '已暂停' : '全部带走'}
               </span>
             </div>
             <div className="flex items-center gap-4 text-[11px]">
               {snapshot.supplyOptions.map((item) => (
-                <span
-                  key={item}
-                  className={
-                    item === snapshot.supplyPick
-                      ? 'font-display text-bone-100'
-                      : 'font-display text-bone-200/35'
-                  }
-                >
+                <span key={item} className="font-display text-bone-100">
                   {ITEM_CATALOG[item].name}
                 </span>
               ))}
             </div>
             <p className="text-[9px] tracking-[0.22em] text-bone-200/30 uppercase">
-              {snapshot.supplyPick ? '补给随身 · 下一道门即将开启' : '看完自动开门 · 无需操作'}
+              补给随身 · 下一道门即将开启
             </p>
           </div>
         </div>
       ) : null}
 
-      {/* Boss supply beat: 玩家选完后镜头切到它那侧的托盘，看它带走一件。 */}
+      {/* Boss supply beat: 镜头切到它那侧的托盘，看它把补给全部收走。 */}
       {phase === 'bossSupply' && snapshot ? (
         <div className="pointer-events-none absolute inset-x-0 top-[8%] z-30 flex justify-center px-4">
           <div className="flex flex-col items-center gap-1.5 border border-rust-500/25 bg-abyss-900/75 px-8 py-2.5 text-center shadow-lg shadow-black/60 backdrop-blur-sm">
             <div className="flex items-baseline gap-3">
               <span className="text-[9px] tracking-[0.45em] text-rust-400/70 uppercase">same table, one more hand</span>
-              <span className="font-display text-base text-bone-200/90">它也伸手挑了一件</span>
+              <span className="font-display text-base text-bone-200/90">它也收走了补给</span>
             </div>
             <p className="text-[9px] tracking-[0.22em] text-bone-200/30 uppercase">
-              它把补给收进斗篷 · 下一层的门就快开了
+              补给收进斗篷 · 下一层的门就快开了
             </p>
           </div>
         </div>

@@ -49,7 +49,7 @@ const RULES: ReadonlyArray<{ title: string; body: string }> = [
   },
   {
     title: '三层赎价',
-    body: '第 1/2/3 层：对手生命 4/5/6，你的血袋 4/4/4，开局补给 0/1/1 件，每次重装补给 1/2/4 件。第 1 层解锁放大镜、镇定剂、锯子；第 2 层解锁手铐、护心镜、借据；第 3 层解锁重锤、窃贼手套。Boss 与玩家共用同一份已解锁道具池。',
+    body: '第 1/2/3 层：对手生命 2/4/5，你的血袋 2/3/4；进第 2/3 层时门前各带 1/2 件，每次重装补给 1/2/4 件。第 1 层解锁放大镜、镇定剂、锯子；第 2 层解锁手铐、护心镜、借据；第 3 层解锁重锤、窃贼手套。Boss 与玩家共用同一份已解锁道具池。',
   },
   {
     title: '快捷键',
@@ -190,8 +190,8 @@ function ItemCard({ item }: { item: ItemId }) {
       <span className="font-display text-2xl text-rust-400/80">{catalog.glyph}</span>
       <div>
         <h3 className="font-display text-sm text-bone-200">{catalog.name}</h3>
-        <p className="mt-1 text-xs leading-relaxed text-bone-200/70">{catalog.summary}</p>
-        <p className="mt-1 text-[11px] leading-relaxed text-rust-300/60 italic">{itemFlavor(item)}</p>
+        <p className="mt-1 text-xs leading-relaxed text-white/90">{catalog.summary}</p>
+        <p className="mt-1 text-[11px] leading-relaxed text-bone-200/40 italic">{itemFlavor(item)}</p>
         <p className="mt-1 text-[10px] tracking-[0.2em] text-bone-200/30 uppercase">
           {unlockLevel <= 0 ? '初始可用' : `第 ${unlockLevel + 1} 层解锁`}
         </p>

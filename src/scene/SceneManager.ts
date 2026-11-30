@@ -8,7 +8,6 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
-import { VignetteShader } from 'three/addons/shaders/VignetteShader.js'
 import {
   ITEM_CATALOG,
   evaluateHand,
@@ -301,6 +300,11 @@ const GOTHIC_TABLE_PANEL_HALF = 0.62
 const GOTHIC_TABLE_PANEL_TOP = 0.525
 const GOTHIC_TABLE_FIT_HALF_X = 3.0
 const GOTHIC_TABLE_FIT_HALF_Z = 2.35
+/** 对局默认机位：桌子中轴上、桌面以上 1.64m、俯角约 10°，让对手正对进画。
+ *  机位必须和桌面中轴对齐（x=0），否则贴片/按键/吊灯全往一侧偏，看起来“歪”。 */
+const TABLE_VIEW_POSITION = new THREE.Vector3(0, 2.62, 5.02)
+const TABLE_VIEW_LOOKAT = new THREE.Vector3(0, 1.18, -3.3)
+const ACTION_BUTTON_SCALE = 0.82
 /** 叙事转头惊吓的包络时长：快攻慢释 */
 const HEAD_SNAP_LIFE = 0.9
 
@@ -337,6 +341,36 @@ const GrainShader = {
     }
   `,
 }
+/** 自写的乘性暗角：three 自带 VignetteShader 是“向 1-darkness 灰混”，
+ *  在接近纯黑的场景里会把画框四周抬成雾白。这里只做乘性压暗，数值越大角越暗 */
+const FrameVignetteShader = {
+  name: 'FrameVignetteShader',
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    offset: { value: 1.0 },
+    darkness: { value: 0.85 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float offset;
+    uniform float darkness;
+    varying vec2 vUv;
+    void main() {
+      vec4 texel = texture2D(tDiffuse, vUv);
+      vec2 uv = (vUv - vec2(0.5)) * offset;
+      float d = smoothstep(0.55, 1.0, dot(uv, uv) * 2.0);
+      float strength = clamp(darkness, 0.0, 1.2) * 0.2;
+      gl_FragColor = vec4(texel.rgb * (1.0 - strength * d), texel.a);
+    }
+  `,
+}
 /** 顶层常量便于 Rollup 静态求值，让取样代码整段在 production 被摇树移除 */
 const devStatsEnabled = import.meta.env.DEV
 const CARD_W = 0.3
@@ -360,7 +394,7 @@ const SCORE_PLATE_SCALE: Readonly<Record<ActorId, number>> = { player: 1, boss: 
  * 倾角不能太大：立牌太高会把对沿那组镜像按键整个挡住。 */
 const SCORE_PLATE_TILT: Readonly<Record<ActorId, number>> = { player: 0, boss: 0.28 }
 /** 游戏主镜头机位，用于让 Boss 贴片转向观众 */
-const SCORE_PLATE_VIEW = new THREE.Vector3(0, 3.62, 4.92)
+const SCORE_PLATE_VIEW = TABLE_VIEW_POSITION.clone()
 
 /** 放大镜特写的保持时长：读数后镜头自动落回桌面机位 */
 const MAGNIFY_HOLD_SECONDS = 2.2
@@ -430,9 +464,9 @@ const CHAPTER_MOOD: ReadonlyArray<{
   readonly flicker: number
   readonly lampDrop: number
 }> = [
-  { fog: 0.042, vignette: 0.85, grain: 0.04, fov: 48, flicker: 1, lampDrop: 0 },
-  { fog: 0.05, vignette: 0.95, grain: 0.07, fov: 46, flicker: 1.3, lampDrop: 0.3 },
-  { fog: 0.06, vignette: 1.05, grain: 0.1, fov: 44, flicker: 1.6, lampDrop: 0.6 },
+  { fog: 0.042, vignette: 0.85, grain: 0.04, fov: 42, flicker: 1, lampDrop: 0 },
+  { fog: 0.05, vignette: 0.95, grain: 0.07, fov: 41, flicker: 1.3, lampDrop: 0.3 },
+  { fog: 0.06, vignette: 1.05, grain: 0.1, fov: 40, flicker: 1.6, lampDrop: 0.6 },
 ]
 
 /** Blender 导出的模型，键名与 public/models/*.glb 对应 */
@@ -959,12 +993,12 @@ export class SceneManager {
   private pumpSlide: THREE.Object3D | null = null
   private pumpBaseZ = 0
 
-  private cameraBase = new THREE.Vector3(0, 3.62, 4.92)
-  private cameraLookAt = new THREE.Vector3(0, 1.02, -0.62)
-  private readonly cameraFrom = new THREE.Vector3(0, 3.62, 4.92)
-  private readonly lookFrom = new THREE.Vector3(0, 1.02, -0.62)
-  private readonly cameraTo = new THREE.Vector3(0, 3.62, 4.92)
-  private readonly lookTo = new THREE.Vector3(0, 1.02, -0.62)
+  private cameraBase = TABLE_VIEW_POSITION.clone()
+  private cameraLookAt = TABLE_VIEW_LOOKAT.clone()
+  private readonly cameraFrom = TABLE_VIEW_POSITION.clone()
+  private readonly lookFrom = TABLE_VIEW_LOOKAT.clone()
+  private readonly cameraTo = TABLE_VIEW_POSITION.clone()
+  private readonly lookTo = TABLE_VIEW_LOOKAT.clone()
   private cameraBlend = 1
   private cameraBlendDuration = 1
   private cameraBlendStartedAt = 0
@@ -1113,7 +1147,7 @@ export class SceneManager {
     this.grainPass = new ShaderPass(GrainShader)
     this.composer.addPass(this.grainPass)
 
-    this.vignettePass = new ShaderPass(VignetteShader)
+    this.vignettePass = new ShaderPass(FrameVignetteShader)
     this.vignettePass.uniforms.offset!.value = 1.0
     this.vignettePass.uniforms.darkness!.value = 0.85
     this.composer.addPass(this.vignettePass)
@@ -1844,8 +1878,8 @@ export class SceneManager {
       case 'table':
       default:
         return {
-          position: new THREE.Vector3(0, 3.62, 4.92),
-          lookAt: new THREE.Vector3(0, 1.02, -0.62),
+          position: TABLE_VIEW_POSITION.clone(),
+          lookAt: TABLE_VIEW_LOOKAT.clone(),
           fov: CHAPTER_MOOD[this.chapterIndex]!.fov,
         }
     }
@@ -4701,14 +4735,18 @@ export class SceneManager {
   }
 
   private buildActionButtons(): void {
+    // 两键仍相贴：间距 = 键宽 × 缩放，键体整体缩到 0.82 后一并内收，远离右侧道具格
+    const side = 0.32 * ACTION_BUTTON_SCALE
     for (const [index, action] of (['hit', 'stand'] as const).entries()) {
-      const button = this.makeActionButton(action, index === 0 ? -0.35 : 0.35, 2.05, 0)
+      // 低机位下按键的投影会同时压住点数贴片和右侧道具格：内收到 ±side（两键相贴）、
+      // 前移到桌沿，再用紧凑键体（见 makeActionButton）把键帽降低约 9cm
+      const button = this.makeActionButton(action, index === 0 ? -side : side, 2.12, 0)
       this.scene.add(button.root)
       this.actionButtons.set(action, button)
     }
     // 对沿镜像一组：只作桌面对称陈列，按道具惯例转 180° 朝 Boss，不参与拾取/悬停
     for (const [index, action] of (['hit', 'stand'] as const).entries()) {
-      const button = this.makeActionButton(action, index === 0 ? 0.35 : -0.35, -2.22, Math.PI)
+      const button = this.makeActionButton(action, index === 0 ? side : -side, -2.12, Math.PI)
       button.root.name = `TableActionBoss-${action}`
       button.face.emissiveIntensity = 0.06
       button.indicator.emissiveIntensity = 0.02
@@ -4723,19 +4761,23 @@ export class SceneManager {
     const root = new THREE.Group()
     root.name = `TableAction-${action}`
     root.userData.tableAction = action
-    root.position.set(x, TABLE_TOP + 0.12, z)
+    // 紧凑键体：底座抬到台面上 0.06，键帽顶约高台面 0.13（原来是 0.22）。
+    // 低机位投影因此不再盖住点数贴片/道具格，同时仍留出底部间隙不出画
+    // 整体缩放 0.82；按压位移是局部坐标，会随缩放等比减小
+    root.scale.setScalar(ACTION_BUTTON_SCALE)
+    root.position.set(x, TABLE_TOP + 0.06 + 0.025 * ACTION_BUTTON_SCALE, z)
     root.rotation.order = 'YXZ'
     root.rotation.set(0.2, yaw, 0)
-    const socket = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.09, 0.44), iron)
+    const socket = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.05, 0.44), iron)
     socket.castShadow = true
     socket.receiveShadow = true
     root.add(socket)
-    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.59, 0.025, 0.39), brass)
-    bezel.position.y = 0.052
+    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.59, 0.018, 0.39), brass)
+    bezel.position.y = 0.03
     root.add(bezel)
     const cap = new THREE.Group()
-    cap.position.y = 0.075
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.53, 0.055, 0.33), iron)
+    cap.position.y = 0.044
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.53, 0.028, 0.33), iron)
     body.castShadow = true
     cap.add(body)
 
@@ -4760,11 +4802,13 @@ export class SceneManager {
     }
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillStyle = '#ead7ad'
+    // 去掉页面压暗层后按键字会被桌面灯顶到接近全白：字色比原先压暗两档，
+    // 只留低强度自发光保证暗处可读
+    ctx.fillStyle = '#c2ab84'
     ctx.font = 'bold 92px "Microsoft YaHei", sans-serif'
     ctx.fillText(action === 'hit' ? '要牌' : '停牌', 256, 131)
     ctx.font = '30px Georgia, serif'
-    ctx.fillStyle = '#bc9b6b'
+    ctx.fillStyle = '#8f7351'
     ctx.fillText(action === 'hit' ? 'H  ·  HIT' : 'S  ·  STAND', 256, 237)
     const texture = new THREE.CanvasTexture(canvas)
     texture.colorSpace = THREE.SRGBColorSpace
@@ -4775,7 +4819,7 @@ export class SceneManager {
     })
     const label = new THREE.Mesh(new THREE.PlaneGeometry(0.525, 0.325), face)
     label.rotation.x = -Math.PI / 2
-    label.position.y = 0.028
+    label.position.y = 0.015
     cap.add(label)
     root.add(cap)
     const indicator = new THREE.MeshStandardMaterial({
@@ -4783,11 +4827,11 @@ export class SceneManager {
       roughness: 0.45, metalness: 0.35,
     })
     const light = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.012, 0.014), indicator)
-    light.position.set(0, 0.066, -0.189)
+    light.position.set(0, 0.034, -0.189)
     root.add(light)
     for (const screwX of [-0.282, 0.282]) {
       const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.008, 8), brass)
-      screw.position.set(screwX, 0.057, 0.165)
+      screw.position.set(screwX, 0.026, 0.165)
       root.add(screw)
     }
     return { root, cap, face, indicator, texture, pressedUntil: 0 }
@@ -5003,15 +5047,15 @@ export class SceneManager {
       const active = this.playerButtonPress?.action === action && this.playerButtonPress.time < 0.3
       const pressed = active || this.elapsed < button.pressedUntil || this.actionPressed === action
       const hovered = actionEnabled && this.actionHovered === action
-      const target = pressed ? 0.05 : hovered ? 0.098 : 0.075
+      const target = pressed ? 0.026 : hovered ? 0.064 : 0.044
       button.cap.position.y += (target - button.cap.position.y) * Math.min(1, dt * 28)
-      button.face.emissiveIntensity = active ? 0.5 : actionEnabled ? (hovered ? 0.42 : 0.24) : 0.06
+      button.face.emissiveIntensity = active ? 0.3 : actionEnabled ? (hovered ? 0.24 : 0.18) : 0.05
       button.indicator.emissiveIntensity = active ? 3.2 : actionEnabled ? (hovered ? 2.6 : 1.4) : 0.02
     }
     for (const [action, button] of this.bossActionButtons) {
       const active = this.bossButtonPress?.action === action && this.bossButtonPress.time < 0.3
       const pressed = active || this.elapsed < button.pressedUntil
-      const target = pressed ? 0.05 : 0.075
+      const target = pressed ? 0.026 : 0.044
       button.cap.position.y += (target - button.cap.position.y) * Math.min(1, dt * 28)
       button.face.emissiveIntensity = active ? 0.5 : 0.06
       button.indicator.emissiveIntensity = active ? 3.2 : 0.02

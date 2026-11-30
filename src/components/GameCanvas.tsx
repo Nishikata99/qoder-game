@@ -220,13 +220,6 @@ export function GameCanvas({
         className="block h-full w-full touch-none select-none"
         aria-label="Blood Ante · 血色底注 3D 牌桌场景"
       />
-      <div
-        className="pointer-events-none absolute inset-0"
-        style={{
-          background:
-            'radial-gradient(ellipse 62% 58% at 50% 46%, rgba(0,0,0,0) 0%, rgba(0,0,0,0.28) 58%, rgba(0,0,0,0.82) 84%, rgba(0,0,0,0.96) 100%)',
-        }}
-      />
       <div className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:bottom-4 focus-within:left-1/2 focus-within:-translate-x-1/2 focus-within:flex focus-within:gap-4 focus-within:bg-black focus-within:p-3">
         <button type="button" aria-keyshortcuts="H" disabled={!tableActionsAllowed || (snapshot?.player.hand.busted ?? false)}
           onClick={() => sceneRef.current?.activateTableAction('hit')}>要牌</button>

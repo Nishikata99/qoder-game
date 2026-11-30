@@ -1326,17 +1326,17 @@ export default function App() {
       </div>
 
       {/* Corner utilities: volume + codex.
-          窄屏横排贴底避开桌沿按键；只有枪口选择阶段抬到操作栏上方，
-          首回合提示显示期间先让位（提示条占同一条底边） */}
+          挪到左下角，给右侧道具格和停牌键让出视野；窄屏横排贴底避开桌沿按键，
+          只有枪口选择阶段抬到操作栏上方，首回合提示显示期间先让位（提示条占同一条底边） */}
       <div
-        className={`absolute right-4 bottom-4 flex flex-col items-end gap-2 transition-opacity duration-700 max-[420px]:right-3 max-[420px]:flex-row max-[420px]:items-center ${
+        className={`absolute left-4 bottom-4 flex flex-col items-start gap-2 transition-opacity duration-700 max-[420px]:left-3 max-[420px]:flex-row max-[420px]:items-center ${
           snapshot?.phase === 'targeting' && snapshot?.pendingShot === 'player'
             ? 'max-[420px]:bottom-[6.25rem]'
             : 'max-[420px]:bottom-4'
         } ${showFirstTurnHint ? 'corner-tools--defer' : ''} ${
           narrativeActive ? 'pointer-events-none opacity-0' : 'opacity-100'
         }`}
-        style={{ right: 'max(1rem, var(--safe-right))' }}
+        style={{ left: 'max(1rem, var(--safe-left))' }}
       >
         <button
           type="button"

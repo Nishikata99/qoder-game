@@ -8335,28 +8335,50 @@ export class SceneManager {
     ctx.lineWidth = 7
     ctx.stroke()
 
-    // 整行统一字号与基线：总点数、暗牌「+ ?」、目标后缀同高同大（Boss 侧按纵深补偿放大）
+    // 整行统一观感：数字与后缀用 Impact；暗牌「+ ?」用雅黑，按数字实测高度对齐（Impact 的 ? 是压缩怪形）
     const fontK = isPlayer ? 1 : 1.12
     const numText = String(info.total)
     const suffixText = `/${info.target}`
+    const qText = '+ ?'
     const gap = info.hidden ? 14 : 0
     const suffixGap = 8
-    const fontFor = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const impactFont = (size: number) => `700 ${size}px Impact, "Arial Black", "Microsoft YaHei", sans-serif`
+    const wordFont = (size: number) => `600 ${size}px "Microsoft YaHei", "Segoe UI", sans-serif`
     const baseSize = Math.round(92 * fontK)
     spaced.letterSpacing = '0px'
     const measure = (size: number) => {
-      ctx.font = fontFor(size)
-      const numW = ctx.measureText(numText).width
-      const qW = info.hidden ? ctx.measureText('+ ?').width : 0
-      const suffixW = ctx.measureText(suffixText).width
-      const lineBox = ctx.measureText(numText + '+ ?' + suffixText)
+      ctx.font = impactFont(size)
+      const numBox = ctx.measureText(numText)
+      const suffixBox = ctx.measureText(suffixText)
+      const numW = numBox.width
+      const suffixW = suffixBox.width
+      const digitH = numBox.actualBoundingBoxAscent + numBox.actualBoundingBoxDescent
+      const digitCenter = (numBox.actualBoundingBoxDescent - numBox.actualBoundingBoxAscent) / 2
+      let qW = 0
+      let qSize = 0
+      let qDy = 0
+      if (info.hidden) {
+        // 让雅黑「?」的字形高度等于数字高度，并把视觉中心对到数字中心
+        const probe = 100
+        ctx.font = wordFont(probe)
+        const probeBox = ctx.measureText('?')
+        const probeH = probeBox.actualBoundingBoxAscent + probeBox.actualBoundingBoxDescent
+        qSize = Math.max(16, Math.round((probe * digitH) / Math.max(1, probeH)))
+        ctx.font = wordFont(qSize)
+        const qBox = ctx.measureText(qText)
+        qW = qBox.width
+        const qCenter = (qBox.actualBoundingBoxDescent - qBox.actualBoundingBoxAscent) / 2
+        qDy = digitCenter - qCenter
+      }
       return {
         numW,
-        qW,
         suffixW,
+        qW,
+        qSize,
+        qDy,
         contentW: numW + gap + qW + suffixGap + suffixW,
-        ascent: lineBox.actualBoundingBoxAscent,
-        descent: lineBox.actualBoundingBoxDescent,
+        ascent: Math.max(numBox.actualBoundingBoxAscent, suffixBox.actualBoundingBoxAscent),
+        descent: Math.max(numBox.actualBoundingBoxDescent, suffixBox.actualBoundingBoxDescent),
       }
     }
     let fontSize = baseSize
@@ -8367,7 +8389,7 @@ export class SceneManager {
       fontSize = Math.max(40, Math.floor(fontSize * maxW / m.contentW))
       m = measure(fontSize)
     }
-    const { numW, qW, suffixW, contentW, ascent, descent } = m
+    const { numW, qW, suffixW, contentW, ascent, descent, qSize, qDy } = m
     const left = (w - contentW) / 2
     const numX = left + numW / 2
     const qX = left + numW + gap + qW / 2
@@ -8376,7 +8398,7 @@ export class SceneManager {
     const baseline = ring.cy + (ascent - descent) / 2
     const outline = Math.max(5, Math.round(fontSize * 0.08))
 
-    ctx.font = fontFor(fontSize)
+    ctx.font = impactFont(fontSize)
     ctx.lineJoin = 'round'
     ctx.strokeStyle = 'rgba(6,10,7,0.5)'
     ctx.lineWidth = outline
@@ -8392,9 +8414,11 @@ export class SceneManager {
     ctx.strokeStyle = 'rgba(6,10,7,0.45)'
     ctx.lineWidth = outline
     if (info.hidden) {
-      ctx.strokeText('+ ?', qX, baseline)
+      ctx.font = wordFont(qSize)
+      ctx.strokeText(qText, qX, baseline + qDy)
       ctx.fillStyle = dim
-      ctx.fillText('+ ?', qX, baseline)
+      ctx.fillText(qText, qX, baseline + qDy)
+      ctx.font = impactFont(fontSize)
     }
     ctx.strokeText(suffixText, suffixX, baseline)
     ctx.fillStyle = dim

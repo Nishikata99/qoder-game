@@ -1971,7 +1971,8 @@ export class GameEngine {
     this.clearReveals()
     const live = chambers.filter((chamber) => chamber === 'live').length
     const blank = chambers.filter((chamber) => chamber === 'blank').length
-    this.log(`弹仓打空，重新装填：${live} 实 ${blank} 空，顺序已打乱。`)
+    // 战报只报"重新装填"，不报实/空数量（弹仓读数属于 HUD 已删除的信息，装填演出本身可见）
+    this.log('弹仓打空，重新装填。顺序已打乱。')
     this.dispatch({ type: 'reload', live, blank })
     const supply = this.currentLevel().reloadSupply ?? 0
     if (supply > 0) {
